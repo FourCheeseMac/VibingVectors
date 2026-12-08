@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VibingVectors — a vector DB & RAG you can see inside</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;800&family=IBM+Plex+Mono:wght@400;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <div class="brand">
+      <h1>VibingVectors</h1>
+      <small>A vector database and RAG pipeline built from scratch, loaded with every NHTSA vehicle recall since 1966.</small>
+    </div>
+    <div class="pills" id="statusPills"></div>
+  </header>
+
+  <nav class="tabs" id="tabs">
+    <button data-tab="overview" class="active"><span class="n">0</span>Overview</button>
+    <button data-tab="embed"><span class="n">1</span>Embed</button>
+    <button data-tab="search"><span class="n">2</span>Search</button>
+    <button data-tab="ask"><span class="n">3</span>Ask (RAG)</button>
+    <button data-tab="write"><span class="n">4</span>Insert / Delete</button>
+    <button data-tab="hnsw"><span class="n">5</span>Inside HNSW</button>
+    <button data-tab="storage"><span class="n">6</span>Storage</button>
+    <button data-tab="bench"><span class="n">7</span>Benchmark</button>
+  </nav>
+
+  <!-- ============================================================ 0 OVERVIEW -->
+  <section class="tab active" id="tab-overview">
+    <div class="split">
+      <div class="stack">
+        <div class="card hero">
+          <div class="label">The one-sentence version</div>
+          <h2>A vector database finds things by <em>meaning</em>, and RAG lets an LLM look things up before it answers.</h2>
+          <p class="lede" style="color:var(--ink)">Type “my brakes feel soft” and get back recalls that say “reduced braking performance” —
+            no shared words needed. Then hand the best matches to an LLM so it answers from real NHTSA records, with citations, instead of from memory.</p>
+        </div>
+        <div class="card">
+          <h3>How it fits together</h3>
+          <div id="pipelineSvg"></div>
+          <p class="small muted mt">Top row runs <b>once</b> (indexing). Bottom row runs on <b>every question</b>. The tabs above walk through each box in order.</p>
+        </div>
+        <div class="grid g2">
+          <div class="card">
+            <div class="label">What</div>
+            <h3>Vector database</h3>
+            <p class="small">Stores <b>embeddings</b> — lists of 384 numbers that place each text somewhere in “meaning space” — and answers
+              “which stored vectors are nearest to this one?” fast, even with millions of them. Plus the normal database jobs:
+              durable writes, deletes, filters, crash recovery.</p>
+          </div>
+          <div class="card">
+            <div class="label">What</div>
+            <h3>RAG</h3>
+            <p class="small"><b>R</b>etrieval-<b>A</b>ugmented <b>G</b>eneration: search first, paste the results into the prompt, then let the
+              LLM write. The model brings language skills; your database brings facts it never saw in training.</p>
+          </div>
+          <div class="card">
+            <div class="label">Why not keyword search?</div>
+            <p class="small">Keywords miss synonyms and paraphrases (“won't stop” vs “loss of braking”). Vectors catch them. But vectors
+              are fuzzy about exact things (recall numbers, years) — so real systems combine both (<b>hybrid search</b>) and add
+              <b>metadata filters</b>. You can try all three in the Search tab.</p>
+          </div>
+          <div class="card">
+            <div class="label">Why not just ask the LLM?</div>
+            <p class="small">It doesn't know recalls filed after its training, can't cite sources, and will invent plausible-sounding
+              recall numbers. Retrieval grounds it: the Ask tab shows the exact prompt it receives.</p>
+          </div>
+        </div>
+      </div>
+      <div class="stack">
+        <div class="card">
+          <h3>What's in the database right now</h3>
+          <div id="ovStats" class="grid g2"></div>
+        </div>
+        <div class="card">
+          <h3>When the server started…</h3>
+          <p class="small muted">…it opened the collection from disk: load the last snapshot, then replay the write-ahead log. This is
+            what crash recovery looks like (Storage tab explains).</p>
+          <div id="ovOpenTrace"></div>
+        </div>
+        <div class="card">
+          <h3>Most-recalled makes</h3>
+          <div id="ovMakes"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================================================ 1 EMBED -->
+  <section class="tab" id="tab-embed">
+    <div class="card hero mb">
+      <div class="label">Step 1 · Embeddings</div>
+      <h2>Text in, 384 numbers out</h2>
+      <p class="lede" style="color:var(--ink)">An embedding model reads text and outputs a vector — a point in 384-dimensional space —
+        placed so that texts with similar meaning land close together. “Close” is measured by <b>cosine similarity</b>: 1.0 means
+        same direction, ~0 means unrelated. Everything else in a vector DB exists to find close points quickly.</p>
+    </div>
+    <div class="split">
+      <div class="stack">
+        <div class="card">
+          <div class="row mb"><span class="label">Try a pair</span>
+            <span class="chip click" data-pair="Brakes may fail to stop the vehicle|Reduced stopping power increases crash risk">brakes ≈ stopping power</span>
+            <span class="chip click" data-pair="The air bag may not deploy in a crash|Airbag inflator could fail to inflate">air bag ≈ airbag</span>
+            <span class="chip click" data-pair="Engine fire risk, park outside|The seat belt may not latch">fire vs seat belt</span>
+            <span class="chip click" data-pair="The tire tread may separate|Tyre may lose its tread">tire ≈ tyre</span>
+          </div>
+          <label class="ctl"><span class="label">Text A</span><textarea id="embA">Brakes may fail to stop the vehicle</textarea></label>
+          <label class="ctl mt"><span class="label">Text B (optional — to compare)</span><textarea id="embB">Reduced stopping power increases crash risk</textarea></label>
+          <div class="row mt"><button class="btn primary" id="embGo">Embed</button><span id="embBusy"></span></div>
+        </div>
+        <div class="card" id="embSim" style="display:none"></div>
+      </div>
+      <div class="stack" id="embOut">
+        <div class="explain"><b>Two embedders are compared side by side.</b> <i>MiniLM</i> is a real neural network (a small transformer, ~90 MB).
+          The <i>hashing</i> embedder just hashes words into buckets — it only “knows” spelling. Pairs with no words in common but the same
+          meaning are where the difference shows.</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================================================ 2 SEARCH -->
+  <section class="tab" id="tab-search">
+    <div class="card hero mb">
+      <div class="label">Step 2 · Retrieval</div>
+      <h2>Find the nearest neighbours</h2>
+      <p class="lede" style="color:var(--ink)">Your query is embedded with the same model as the documents, then the index finds the stored
+        vectors closest to it. Switch between <b>vector</b> (meaning), <b>keyword</b> (BM25, exact words) and <b>hybrid</b> (both, merged), and between
+        indexes: <b>flat</b> checks every vector (exact, slow), <b>HNSW</b> walks a graph, <b>IVF</b> searches a few clusters (both approximate, fast).</p>
+    </div>
+    <div class="card mb">
+      <div class="row"><input type="text" class="big grow" id="sQ" value="steering wheel may come off while driving">
+        <button class="btn primary" id="sGo">Search</button></div>
+      <div class="row mt">
+        <div class="seg" id="sMode"><button data-v="vector" class="on">Vector</button><button data-v="keyword">Keyword</button><button data-v="hybrid">Hybrid</button></div>
+        <div class="seg" id="sIndex"><button data-v="hnsw" class="on">HNSW</button><button data-v="ivf">IVF</button><button data-v="flat">Flat</button></div>
+        <label class="ctl small">k <input type="number" id="sK" value="8" min="1" max="50" style="width:70px"></label>
+        <label class="ctl small"><span>ef_search <b id="sEfV">64</b></span><input type="range" id="sEf" min="4" max="400" value="64"></label>
+        <label class="ctl small"><span>nprobe <b id="sNpV">8</b></span><input type="range" id="sNp" min="1" max="64" value="8"></label>
+        <label class="check small"><input type="checkbox" id="sAuto"> auto-filter (pull make/year from query)</label>
+      </div>
+      <details class="mt"><summary>Metadata filter (JSON)</summary>
+        <p class="small muted">Mongo-style: <code>{"makes": {"$contains": "FORD"}, "year_min": {"$gte": 2015}}</code>,
+          <code>{"do_not_drive": true}</code>, <code>{"$or": [...]}</code>. Fields: makes, models, years, year_min, year_max, component,
+          manufacturer, report_year, units_affected, recall_type (V/E/T/C), do_not_drive, park_outside, completion_rate, chunk_type.</p>
+        <textarea id="sWhere" placeholder='{"makes": {"$contains": "TOYOTA"}}'></textarea>
+      </details>
+    </div>
+    <div class="split">
+      <div><div id="sInfo"></div><div id="sHits"></div></div>
+      <div class="stack">
+        <div class="card"><h3>The neighbourhood, squashed to 2-D</h3>
+          <div id="sMap"></div>
+          <div class="legend"><span style="--c:var(--warn)">query</span><span style="--c:var(--s1)">returned</span><span style="--c:var(--disabled)">other true neighbours (exact top-40)</span></div>
+          <p class="small faint mt">PCA keeps 2 of 384 dimensions, so treat this as a sketch: closeness here roughly, not exactly, matches closeness in the real space.</p>
+        </div>
+        <div><div class="label mb">What the database did</div><div id="sTrace"></div></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================================================ 3 ASK -->
+  <section class="tab" id="tab-ask">
+    <div class="card hero mb">
+      <div class="label">Step 3 · Retrieval-Augmented Generation</div>
+      <h2>Ask a question; watch every stage</h2>
+      <p class="lede" style="color:var(--ink)">Understand → embed → retrieve → de-duplicate → build prompt → generate. If Claude credentials
+        are set up the answer is written by Claude; otherwise <b>offline mode</b> shows the passages and the exact prompt an LLM would get.</p>
+    </div>
+    <div class="card mb">
+      <div class="row"><input type="text" class="big grow" id="aQ" value="Are there recalls for the 2017 Honda CR-V airbags?">
+        <button class="btn primary" id="aGo">Ask</button></div>
+      <div class="row mt" id="aSamples"></div>
+      <div class="row mt">
+        <div class="seg" id="aMode"><button data-v="hybrid" class="on">Hybrid</button><button data-v="vector">Vector</button><button data-v="keyword">Keyword</button></div>
+        <div class="seg" id="aLLM"><button data-v="auto" class="on">LLM: auto</button><button data-v="offline">Offline</button><button data-v="claude">Claude</button></div>
+        <label class="ctl small">sources <input type="number" id="aK" value="6" min="1" max="15" style="width:70px"></label>
+        <label class="check small"><input type="checkbox" id="aAuto" checked> auto-filter</label>
+      </div>
+    </div>
+    <div id="aOut" class="stack"></div>
+  </section>
+
+  <!-- ============================================================ 4 WRITE -->
+  <section class="tab" id="tab-write">
+    <div class="card hero mb">
+      <div class="label">Step 4 · Writes</div>
+      <h2>Insert, update, delete — and what each one touches</h2>
+      <p class="lede" style="color:var(--ink)">Make up a recall and insert it. Watch it get logged to the WAL <i>before</i> anything else, written
+        to a slot, indexed for keywords, and wired into the HNSW graph. Insert again with the same id to see an update (= tombstone + insert).
+        Delete it to see a tombstone.</p>
+    </div>
+    <div class="split">
+      <div class="stack">
+        <div class="card">
+          <h3>A made-up recall</h3>
+          <div class="grid g2">
+            <label class="ctl"><span class="label">id</span><input type="text" id="wId" value="DEMO0001:problem"></label>
+            <label class="ctl"><span class="label">make</span><input type="text" id="wMake" value="VIBEMOTORS"></label>
+            <label class="ctl"><span class="label">model</span><input type="text" id="wModel" value="HOVERCAT"></label>
+            <label class="ctl"><span class="label">year</span><input type="number" id="wYear" value="2027"></label>
+          </div>
+          <label class="ctl mt"><span class="label">component</span><input type="text" id="wComp" value="SERVICE BRAKES, HYDRAULIC"></label>
+          <label class="ctl mt"><span class="label">defect</span><textarea id="wDefect">The brake fluid reservoir cap may crack in cold weather, allowing fluid to leak out.</textarea></label>
+          <label class="ctl mt"><span class="label">consequence</span><textarea id="wCons">A loss of brake fluid can reduce braking performance, increasing the risk of a crash.</textarea></label>
+          <label class="ctl mt"><span class="label">remedy</span><textarea id="wRem">Dealers will replace the reservoir cap, free of charge.</textarea></label>
+          <div class="row mt">
+            <button class="btn primary" id="wIns">Insert / update</button>
+            <button class="btn" id="wFind">Search for it</button>
+            <button class="btn danger" id="wDel">Delete</button>
+          </div>
+        </div>
+      </div>
+      <div class="stack" id="wOut">
+        <div class="explain">Tip: after inserting, use <b>Search for it</b> with a query that shares <i>no words</i> with your text
+          (e.g. “car can't stop in winter”) and see whether it comes up. After deleting, search again: it's gone from results, but the
+          Storage tab will show it as a tombstone until compaction.</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================================================ 5 HNSW -->
+  <section class="tab" id="tab-hnsw">
+    <div class="card hero mb">
+      <div class="label">Step 5 · The index</div>
+      <h2>Inside an HNSW graph</h2>
+      <p class="lede" style="color:var(--ink)">Every vector is a node linked to ~16–32 similar ones. A few nodes also live on higher “express”
+        layers with long-range links. A search starts at the top, greedily hops toward the query, drops a layer, and repeats; on layer 0 it
+        runs a wider “beam” search. That's why it checks a few thousand vectors instead of all of them.</p>
+    </div>
+    <div class="card mb">
+      <div class="row"><input type="text" class="big grow" id="hQ" value="tire tread separation">
+        <button class="btn primary" id="hGo">Trace the search</button>
+        <button class="btn" id="hPlay">▶ Replay</button></div>
+      <div class="row mt" id="hStats"></div>
+    </div>
+    <div id="hLayers" class="stack"></div>
+  </section>
+
+  <!-- ============================================================ 6 STORAGE -->
+  <section class="tab" id="tab-storage">
+    <div class="card hero mb">
+      <div class="label">Step 6 · Durability</div>
+      <h2>WAL, snapshots, tombstones, compaction</h2>
+      <p class="lede" style="color:var(--ink)">Every change is appended to the <b>write-ahead log</b> first. A <b>checkpoint</b> writes the whole
+        collection to a snapshot and empties the log. On restart: load snapshot, <b>replay</b> the log. Deletes leave <b>tombstones</b>; <b>compaction</b>
+        rewrites everything without them.</p>
+    </div>
+    <div class="split">
+      <div class="stack">
+        <div class="card"><div class="row"><h3 class="grow" style="margin:0">Write-ahead log (newest last)</h3>
+          <button class="btn" id="stRefresh">Refresh</button></div>
+          <div id="stWal" class="mt"></div></div>
+      </div>
+      <div class="stack">
+        <div class="card"><h3>State</h3><div id="stStats" class="grid g2"></div></div>
+        <div class="card"><h3>Try it</h3>
+          <div class="row"><button class="btn" id="stCkpt">Checkpoint</button><button class="btn primary" id="stReopen">Simulate restart</button>
+            <button class="btn" id="stCompact">Compact</button></div>
+          <p class="small muted mt"><b>Simulate restart</b> throws away everything in memory and rebuilds it from disk, exactly like recovering
+            after a crash. Insert something (tab 4) without checkpointing first, then restart: the trace shows it being replayed from the WAL.
+            <b>Compact</b> rebuilds the HNSW graph from scratch — with ~60k vectors that takes a few minutes in pure Python.</p>
+          <div id="stOut" class="mt"></div></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================================================ 7 BENCH -->
+  <section class="tab" id="tab-bench">
+    <div class="card hero mb">
+      <div class="label">Step 7 · Trade-offs</div>
+      <h2>Recall vs. speed, measured</h2>
+      <p class="lede" style="color:var(--ink)">“Approximate” nearest-neighbour search trades a little accuracy for a lot of speed. <b>recall@10</b> =
+        how many of the true 10 nearest (from the exact flat scan) the index found. Turn up <code>ef_search</code> (HNSW) or <code>nprobe</code> (IVF)
+        and recall rises — so does the cost.</p>
+    </div>
+    <div class="card mb"><div class="row"><button class="btn primary" id="bGo">Run benchmark</button>
+      <label class="ctl small">queries <input type="number" id="bN" value="50" style="width:80px"></label>
+      <span class="small muted">First run builds the IVF index (k-means) — allow ~30–60 s.</span><span id="bBusy"></span></div></div>
+    <div class="split"><div class="card"><div id="bChart"></div>
+      <div class="legend"><span style="--c:var(--s1)">HNSW (ef_search)</span><span style="--c:var(--s2)">IVF (nprobe)</span><span style="--c:var(--s3)">Flat (exact)</span></div></div>
+      <div id="bTable"></div></div>
+  </section>
+
+  <footer>Data: NHTSA recall flat files (data/). Code: <span class="mono">vibingvectors/</span> — every number on this page comes from code you can read.</footer>
+</div>
+
+<div class="modal-bg" id="modal"><div class="modal" id="modalBody"></div></div>
+<script src="/static/app.js"></script>
+</body>
+</html>
