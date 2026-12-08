@@ -10,6 +10,97 @@ written to be read top to bottom.
 * 📘 **[docs/LEARN.md](docs/LEARN.md)**: the guided tour of the concepts. Start here.
 * 🗺️ **[docs/PLAN.md](docs/PLAN.md)**: the design and the reasoning behind it.
 
+## Quickstart
+
+You need Python 3.11+ and about 1 GB of free disk space. The commands are for
+Windows / PowerShell; on macOS/Linux use `.venv/bin/python` instead of `.venv\Scripts\python`.
+
+### 1. Get the code and install
+
+```powershell
+git clone https://github.com/FourCheeseMac/VibingVectors.git
+cd VibingVectors
+python -m venv .venv
+.venv\Scripts\pip install -r requirements.txt
+```
+
+### 2. Download the NHTSA recall data into `data/`
+
+The data is public and comes from the **Recalls** section of NHTSA's
+[Datasets and APIs page](https://www.nhtsa.gov/nhtsa-datasets-and-apis) (the "flat files").
+It is too big for git, so download it yourself into a folder named `data/` at the
+root of the repo. Leave the files zipped: the loader reads the zips directly.
+
+| File | Needed? | What it is |
+|---|---|---|
+| [`FLAT_RCL_POST_2010.zip`](https://static.nhtsa.gov/odi/ffdd/rcl/FLAT_RCL_POST_2010.zip) | **required** | recalls from 2010 onward (one row per make/model/year) |
+| [`FLAT_RCL_PRE_2010.zip`](https://static.nhtsa.gov/odi/ffdd/rcl/FLAT_RCL_PRE_2010.zip) | **required** | recalls from 1966 to 2009 |
+| [`RCL.txt`](https://static.nhtsa.gov/odi/ffdd/rcl/RCL.txt) | recommended | field definitions for the flat files (worth reading) |
+| [`FLAT_RCL_Qrtly_Rpts.zip`](https://static.nhtsa.gov/odi/ffdd/rcl/FLAT_RCL_Qrtly_Rpts.zip) | optional | quarterly remedy reports, used for the "% of vehicles fixed" numbers |
+| `RCL_FROM_<years>.zip` (e.g. [`RCL_FROM_2020_2024.zip`](https://static.nhtsa.gov/odi/ffdd/rcl/RCL_FROM_2020_2024.zip)) | optional | lists of owner letters and notices filed for each recall |
+
+Or download them all with one PowerShell command, run from the repo root:
+
+```powershell
+$files = "FLAT_RCL_POST_2010.zip","FLAT_RCL_PRE_2010.zip","RCL.txt","FLAT_RCL_Qrtly_Rpts.zip","RCL_FROM_2000_2004.zip","RCL_FROM_2005_2009.zip","RCL_FROM_2010_2014.zip","RCL_FROM_2015_2019.zip","RCL_FROM_2020_2024.zip","RCL_FROM_2025_2026.zip"
+New-Item -ItemType Directory -Force data | Out-Null
+foreach ($f in $files) { Invoke-WebRequest "https://static.nhtsa.gov/odi/ffdd/rcl/$f" -OutFile "data\$f" }
+```
+
+You should end up with:
+
+```
+VibingVectors/
+  data/
+    FLAT_RCL_POST_2010.zip
+    FLAT_RCL_PRE_2010.zip
+    FLAT_RCL_Qrtly_Rpts.zip
+    RCL.txt
+    RCL_FROM_*.zip
+  vibingvectors/
+  ...
+```
+
+The tool looks for `data/` in the current folder and its parents. To keep the data
+somewhere else, set `VV_DATA_DIR` to that folder (`$env:VV_DATA_DIR = "D:\nhtsa"`).
+
+### 3. Build the database
+
+```powershell
+.venv\Scripts\python -m vibingvectors ingest
+```
+
+This groups the rows into recalls, splits them into chunks, turns each chunk into a
+vector, and writes the database to `vvdb/`. The first run downloads the ~90 MB embedding
+model. All the data takes **~7–8 minutes** on a laptop CPU; for a quicker, smaller
+version, use `ingest --since 2020`. You only do this once.
+
+### 4. Use it
+
+```powershell
+.venv\Scripts\python -m vibingvectors serve
+```
+
+Open **http://127.0.0.1:8000** and work through the tabs from left to right:
+
+| Tab | Try this |
+|---|---|
+| **Overview** | the size of the database and how it got built |
+| **Embed** | type a sentence and see the tokens and the 384 numbers it becomes |
+| **Search** | `my brakes feel soft`, then switch between *vector*, *keyword* and *hybrid* |
+| **Ask (RAG)** | `Are there recalls for the 2017 Honda CR-V airbags?` and watch the filters, retrieval and prompt |
+| **Insert/Delete** | add a made-up recall, find it, delete it, and watch the write-ahead log |
+| **Inside HNSW** | replay a search hopping down the graph's layers |
+| **Storage** | the WAL, snapshots, compaction and a simulated crash + restart |
+| **Benchmark** | speed vs accuracy for the flat, IVF and HNSW indexes |
+
+Prefer the terminal? `.venv\Scripts\python -m vibingvectors tour` gives a narrated
+walk-through of the same ideas. Then read [docs/LEARN.md](docs/LEARN.md) alongside the UI.
+
+By default the Ask tab runs in **offline mode** (it shows what it found and the exact
+prompt an LLM would get). To have Claude write the answers, see
+[Turning on Claude](#turning-on-claude-for-the-g-in-rag).
+
 ## What's inside
 
 | | |
@@ -24,30 +115,8 @@ written to be read top to bottom.
 Measured on the full dataset: HNSW finds **99.8%** of the true top-10 neighbours while
 computing distances to **~900** of 60,126 vectors (≈1.5%).
 
-## Quick start (Windows / PowerShell)
+## More commands
 
-```powershell
-python -m venv .venv
-```
-```powershell
-.venv\Scripts\pip install -r requirements.txt
-```
-```powershell
-.venv\Scripts\python -m vibingvectors ingest
-```
-```powershell
-.venv\Scripts\python -m vibingvectors serve
-```
-
-Then open http://127.0.0.1:8000.
-
-* `ingest` reads `data/` (it searches the current folder and its parents, or set
-  `VV_DATA_DIR`), downloads the ~90 MB embedding model once, and builds `vvdb/`.
-  Full data takes ~7–8 minutes on a laptop CPU. For a quick one use
-  `ingest --since 2020`.
-* `data/` and `vvdb/` are git-ignored (too big for git).
-
-Other things to try:
 
 ```powershell
 .venv\Scripts\python -m vibingvectors tour
