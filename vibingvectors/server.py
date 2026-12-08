@@ -20,6 +20,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from .clusters import ANALYSIS_DIR, ClusterMap
 from .embeddings import get_embedder
 from .ingest import COLLECTION, DEFAULT_DB
 from .nhtsa import RECALL_TYPES
@@ -52,6 +53,17 @@ class State:
         self.open_trace: dict | None = None
         self._recalls: dict[str, dict] | None = None
         self._proj: np.ndarray | None = None
+        self._cmap: ClusterMap | None = None
+
+    def cmap(self) -> ClusterMap:
+        col = self.need()
+        folder = col.folder / ANALYSIS_DIR
+        if self._cmap is None or self._cmap.folder != folder:
+            if not ClusterMap.exists(folder):
+                raise HTTPException(404, "No cluster map yet. Run: python -m vibingvectors analyze "
+                                         "(or press 'Build the map' in the Clusters tab)")
+            self._cmap = ClusterMap(folder)
+        return self._cmap
 
     def load(self) -> None:
         if COLLECTION not in self.db.list_collections():
@@ -94,6 +106,11 @@ def pca_2d(vecs: np.ndarray) -> np.ndarray:
     span = np.abs(p).max(0)
     span[span == 0] = 1
     return p / span
+
+
+def _years(ys: list[int]) -> str:
+    ys = sorted(y for y in ys if y and y < 9999)
+    return "" if not ys else str(ys[0]) if ys[0] == ys[-1] else f"{ys[0]}–{ys[-1]}"
 
 
 def brief(rec: dict[str, Any]) -> dict[str, Any]:
@@ -148,6 +165,17 @@ class DeleteReq(BaseModel):
 class GraphReq(BaseModel):
     query: str | None = None
     layer: int | None = None
+
+
+class LocateReq(BaseModel):
+    query: str
+
+
+class AnalyzeReq(BaseModel):
+    k: int = 30
+    min_cluster_size: int = 40
+    min_samples: int = 10
+    resolution: float = 1.0
 
 
 class BenchReq(BaseModel):
@@ -386,5 +414,63 @@ def create_app(db_path: Path | None = None) -> FastAPI:
             col = st.need()
             from .bench import run_benchmark
             return run_benchmark(col, n_queries=req.queries, k=req.k)
+
+    # ------------------------------------------------------------------ clusters (advanced)
+
+    @app.get("/api/clusters")
+    def clusters():
+        with st.lock:
+            col = st.need()
+            folder = col.folder / ANALYSIS_DIR
+            if not ClusterMap.exists(folder):
+                return {"ready": False}
+            s = st.cmap().summary
+            src = s.get("source", {})
+            stale = src.get("live_chunks") != col.store.live_count or src.get("last_lsn") != col.wal.last_lsn
+            return {"ready": True, "stale": stale, **s}
+
+    @app.get("/api/clusters/points")
+    def cluster_points():
+        with st.lock:
+            return FileResponse(st.cmap().folder / "points.json", media_type="application/json")
+
+    @app.get("/api/clusters/point/{i}")
+    def cluster_point(i: int):
+        with st.lock:
+            cm = st.cmap()
+            if not 0 <= i < len(cm.campnos):
+                raise HTTPException(404, "no such point")
+            campno = cm.campnos[i]
+            r = st.recalls().get(campno, {})
+            text = " ".join(x for x in [r.get("defect") or r.get("notes"), r.get("consequence")] if x)
+            vehicles = [f"{mk} {md} {_years(ys)}" for mk, models in (r.get("vehicles") or {}).items()
+                        for md, ys in models.items()]
+            return {"i": i, "campno": campno, "text": text[:900], "remedy": (r.get("remedy") or "")[:400],
+                    "manufacturer": r.get("manufacturer"), "components": r.get("components"),
+                    "report_date": r.get("report_date"), "units_affected": r.get("units_affected"),
+                    "do_not_drive": r.get("do_not_drive"), "park_outside": r.get("park_outside"),
+                    "vehicles": vehicles[:8], "n_vehicles": len(vehicles),
+                    "hdbscan": int(cm.labels["hdbscan"][i]), "leiden": int(cm.labels["leiden"][i])}
+
+    @app.post("/api/clusters/locate")
+    def cluster_locate(req: LocateReq):
+        with st.lock:
+            cm = st.cmap()
+            t = time.perf_counter()
+            q = normalize(st.embedder.embed([req.query])[0])
+            out = cm.locate(q)
+            out["ms"] = round((time.perf_counter() - t) * 1000, 1)
+            return out
+
+    @app.post("/api/clusters/run")
+    def cluster_run(req: AnalyzeReq):
+        """Re-run the whole pipeline with new knobs (~40 s on the full data)."""
+        with st.lock:
+            col = st.need()
+            from .clusters import analyze
+            tr = Trace("analyze")
+            analyze(col, tr, **req.model_dump())
+            st._cmap = None
+            return {"ok": True, "trace": tr.to_dict()}
 
     return app

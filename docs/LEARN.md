@@ -372,3 +372,9 @@ Everything here exists in production systems, plus:
 4. Implement scalar quantisation: store `int8` vectors in the store and
    re-rank the top 50 in float32. Measure recall and memory.
 5. Make `generate_claude` stream tokens to the browser (Server-Sent Events).
+
+---
+
+**Next:** [ADVANCED.md](ADVANCED.md) turns the question around. Instead of “what is near this
+query?”, it asks “what groups exist in all 30k recalls?”, using UMAP, HDBSCAN, Leiden and cluster centroids,
+explored in the **Clusters** tab.

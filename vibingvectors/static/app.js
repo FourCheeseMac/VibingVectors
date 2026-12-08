@@ -24,6 +24,7 @@ function showTab(name) {
   $$("#tabs button").forEach((x) => x.classList.toggle("active", x.dataset.tab === name));
   $$("section.tab").forEach((s) => s.classList.toggle("active", s.id === "tab-" + name));
   if (name === "storage") loadStorage();
+  if (name === "clusters") clInit();
   history.replaceState(null, "", "#" + name);
 }
 $$(".seg").forEach((seg) => seg.addEventListener("click", (e) => {
@@ -429,6 +430,479 @@ $("#bGo").addEventListener("click", async () => {
   } catch (e) { errBox($("#bTable"), e); }
   busy($("#bBusy"), false);
 });
+
+// ------------------------------------------------------------------ 8 CLUSTERS (advanced)
+// One canvas, ~30k dots. Dots are drawn as small glowing sprites with additive blending, so dense regions
+// light up. A uniform grid over the [0,1]² map makes hover lookups fast.
+const CL = {
+  sum: null, pts: null, method: "hdbscan", colorBy: "cluster", sel: null, selPoint: -1, hover: -1,
+  query: null, querySet: null, view: { s: 1, cx: 0.5, cy: 0.5 }, vis: null, counts: null,
+  f: { y0: 0, y1: 9999, make: -1, comp: -1, prob: 0, noise: true, dnd: false, labels: true },
+  sprites: new Map(), grid: null, ready: false, loading: false, dpr: 1,
+};
+const PLASMA = ["#3B2AC9", "#7B1FD6", "#B5258F", "#E5506A", "#FA8D3B", "#F9D423"];
+const NOISE_C = "#4A4858";
+
+function clHue(i) { return `hsl(${(i * 137.508 + 265) % 360} 88% 63%)`; }
+function clRamp(t) {
+  t = Math.min(1, Math.max(0, t)) * (PLASMA.length - 1);
+  const i = Math.min(PLASMA.length - 2, Math.floor(t)), f = t - i;
+  const a = PLASMA[i].match(/\w\w/g).map((h) => parseInt(h, 16)), b = PLASMA[i + 1].match(/\w\w/g).map((h) => parseInt(h, 16));
+  return `rgb(${a.map((v, k) => Math.round(v + (b[k] - v) * f)).join(",")})`;
+}
+const clLabels = () => CL.pts[CL.method];
+const clClusters = () => CL.sum[CL.method];
+function clClusterColor(c) { return c < 0 ? NOISE_C : clHue(c); }
+function clColorOf(i) {
+  const P = CL.pts;
+  switch (CL.colorBy) {
+    case "comp": return P.comp[i] < 12 ? clHue(P.comp[i] * 3) : NOISE_C;
+    case "year": return clRamp((P.year[i] - CL.yearMin) / Math.max(1, CL.yearMax - CL.yearMin));
+    case "units": return clRamp(Math.log10(1 + P.units[i]) / 6.5);
+    default: return clClusterColor(clLabels()[i]);
+  }
+}
+function clSprite(color, r) {
+  const key = color + "|" + r;
+  let s = CL.sprites.get(key);
+  if (!s) {
+    s = document.createElement("canvas");
+    const d = Math.ceil(r * 2 + 2); s.width = s.height = d;
+    const g = s.getContext("2d"), grad = g.createRadialGradient(d / 2, d / 2, 0, d / 2, d / 2, r);
+    grad.addColorStop(0, "#FFFFFF"); grad.addColorStop(0.18, color); grad.addColorStop(0.6, color); grad.addColorStop(1, "rgba(0,0,0,0)");
+    g.fillStyle = grad; g.fillRect(0, 0, d, d);
+    CL.sprites.set(key, s);
+  }
+  return s;
+}
+
+async function clInit() {
+  if (CL.ready || CL.loading) { if (CL.ready) clResize(); return; }
+  CL.loading = true;
+  try {
+    const s = await api("/api/clusters");
+    if (!s.ready) { $("#clEmpty").style.display = ""; $("#clMain").style.display = "none"; CL.loading = false; return; }
+    CL.sum = s;
+    CL.pts = await api("/api/clusters/points");
+    $("#clEmpty").style.display = "none"; $("#clMain").style.display = "";
+    clSetup();
+    CL.ready = true;
+  } catch (e) { $("#clEmpty").style.display = ""; errBox($("#clBuildBusy"), e); }
+  CL.loading = false;
+}
+
+function clSetup() {
+  const P = CL.pts, S = CL.sum;
+  const years = P.year.filter((y) => y > 0);
+  CL.yearMin = Math.min(...years); CL.yearMax = Math.max(...years);
+  for (const id of ["clY0", "clY1"]) { const el = $("#" + id); el.min = CL.yearMin; el.max = CL.yearMax; }
+  $("#clY0").value = CL.yearMin; $("#clY1").value = CL.yearMax;
+  CL.f.y0 = CL.yearMin; CL.f.y1 = CL.yearMax;
+  const cnt = (arr, n) => { const c = new Array(n).fill(0); arr.forEach((v) => c[v]++); return c; };
+  const mc = cnt(P.make, P.makes.length), cc = cnt(P.comp, P.comps.length);
+  $("#clMake").innerHTML = `<option value="-1">all makes</option>` + P.makes.slice(0, 120).map((m, i) => `<option value="${i}">${esc(m)} (${fmt(mc[i])})</option>`).join("");
+  $("#clComp").innerHTML = `<option value="-1">all components</option>` + P.comps.map((m, i) => `<option value="${i}">${esc(m)} (${fmt(cc[i])})</option>`).join("");
+  $("#ckK").value = S.params.k; $("#ckMCS").value = S.params.min_cluster_size; $("#ckMS").value = S.params.min_samples; $("#ckRes").value = S.params.resolution;
+  $("#clStale").innerHTML = S.stale ? `<span class="pill warn" title="The collection changed since this map was built">map is older than the DB · rebuild</span>`
+    : `<span class="pill ok">built ${esc(S.source.created)}</span>`;
+  $("#clTrace").innerHTML = renderTrace(S.trace, "analyze");
+  // spatial grid for hover
+  const G = 160, grid = Array.from({ length: G * G }, () => []);
+  for (let i = 0; i < P.n; i++) {
+    const gx = Math.min(G - 1, Math.max(0, Math.floor(P.x[i] * G))), gy = Math.min(G - 1, Math.max(0, Math.floor(P.y[i] * G)));
+    grid[gy * G + gx].push(i);
+  }
+  CL.grid = { G, cells: grid };
+  clMetrics();
+  clFilter();
+  clResize();
+}
+
+function clFilter() {
+  const P = CL.pts, f = CL.f, lab = clLabels(), n = P.n;
+  const vis = new Uint8Array(n), counts = new Map();
+  let shown = 0;
+  for (let i = 0; i < n; i++) {
+    if (P.year[i] && (P.year[i] < f.y0 || P.year[i] > f.y1)) continue;
+    if (f.make >= 0 && P.make[i] !== f.make) continue;
+    if (f.comp >= 0 && P.comp[i] !== f.comp) continue;
+    if (f.dnd && !P.dnd[i]) continue;
+    if (lab[i] < 0 && !f.noise) continue;
+    if (CL.method === "hdbscan" && f.prob > 0 && P.prob[i] < f.prob) continue;
+    vis[i] = 1; shown++;
+    counts.set(lab[i], (counts.get(lab[i]) || 0) + 1);
+  }
+  CL.vis = vis; CL.counts = counts; CL.shown = shown;
+  $("#clYearLbl").textContent = `${f.y0}–${f.y1}`;
+  $("#clProbWrap").style.display = CL.method === "hdbscan" ? "" : "none";
+  clList(); clLegend(); clDraw();
+}
+
+function clList() {
+  const q = $("#clFind").value.trim().toLowerCase();
+  const items = clClusters().filter((c) => !q || c.name.toLowerCase().includes(q) || c.terms.some(([t]) => t.includes(q)) ||
+    c.components.some(([k]) => k.toLowerCase().includes(q)));
+  $("#clNClusters").textContent = `${clClusters().length} ${CL.method === "hdbscan" ? "clusters" : "communities"}`;
+  $("#clList").innerHTML = items.map((c) => {
+    const k = CL.counts.get(c.id) || 0;
+    return `<div class="it ${CL.sel === c.id ? "on" : ""} ${k ? "" : "empty"}" data-c="${c.id}"><i class="sw" style="background:${clClusterColor(c.id)}"></i>
+      <span>${esc(c.name)}</span><span class="n">${k === c.size ? fmt(c.size) : fmt(k) + "/" + fmt(c.size)}</span></div>`;
+  }).join("") || '<div class="it">no match</div>';
+}
+
+function clLegend() {
+  const P = CL.pts;
+  let h = "";
+  if (CL.colorBy === "comp") h = P.comps.slice(0, 12).map((c, i) => `<span style="--c:${clHue(i * 3)}">${esc(c)}</span>`).join("") + `<span style="--c:${NOISE_C}">other</span>`;
+  else if (CL.colorBy === "year") h = `<span class="mono">${CL.yearMin}<i class="ramp" style="background:linear-gradient(90deg,${PLASMA.join(",")})"></i>${CL.yearMax}</span>`;
+  else if (CL.colorBy === "units") h = `<span class="mono">1 vehicle<i class="ramp" style="background:linear-gradient(90deg,${PLASMA.join(",")})"></i>3M+ vehicles</span>`;
+  else h = `<span class="mono">${CL.method === "hdbscan" ? "grey = noise (no dense crowd)" : "grey = tiny community"}</span>`;
+  $("#clLegend").innerHTML = h;
+}
+
+function clResize() {
+  const cv = $("#clCanvas"); if (!cv || !cv.offsetWidth) return;
+  CL.dpr = window.devicePixelRatio || 1;
+  cv.width = cv.offsetWidth * CL.dpr; cv.height = cv.offsetHeight * CL.dpr;
+  clDraw();
+}
+window.addEventListener("resize", () => { if (CL.ready) clResize(); });
+
+// world [0,1]² ↔ screen (CSS px). y is flipped so "up" is up.
+function clScale() { const cv = $("#clCanvas"); return Math.min(cv.offsetWidth, cv.offsetHeight) * 0.92 * CL.view.s; }
+function clToScreen(x, y) {
+  const cv = $("#clCanvas"), k = clScale();
+  return [cv.offsetWidth / 2 + (x - CL.view.cx) * k, cv.offsetHeight / 2 - (y - CL.view.cy) * k];
+}
+function clToWorld(sx, sy) {
+  const cv = $("#clCanvas"), k = clScale();
+  return [CL.view.cx + (sx - cv.offsetWidth / 2) / k, CL.view.cy - (sy - cv.offsetHeight / 2) / k];
+}
+
+function clDraw() {
+  if (!CL.pts) return;
+  const cv = $("#clCanvas"), g = cv.getContext("2d"), P = CL.pts, lab = clLabels();
+  const W = cv.offsetWidth, H = cv.offsetHeight;
+  g.setTransform(CL.dpr, 0, 0, CL.dpr, 0, 0);
+  g.globalCompositeOperation = "source-over";
+  g.fillStyle = "#17151F"; g.fillRect(0, 0, W, H);
+  const r = Math.max(2.6, Math.min(7, 2.6 * Math.sqrt(CL.view.s)));
+  const focus = CL.sel != null ? (i) => lab[i] === CL.sel : CL.querySet ? (i) => CL.querySet.has(i) : null;
+  // pass 1: dimmed context; pass 2: highlighted points with additive glow
+  const buckets = new Map(), dim = [];
+  for (let i = 0; i < P.n; i++) {
+    if (!CL.vis[i]) continue;
+    const [sx, sy] = clToScreen(P.x[i], P.y[i]);
+    if (sx < -6 || sy < -6 || sx > W + 6 || sy > H + 6) continue;
+    if (focus && !focus(i)) { dim.push(sx, sy); continue; }
+    const c = clColorOf(i);
+    let b = buckets.get(c); if (!b) buckets.set(c, (b = [])); b.push(sx, sy);
+  }
+  g.fillStyle = "rgba(160,155,190,0.16)";
+  for (let k = 0; k < dim.length; k += 2) g.fillRect(dim[k] - 0.8, dim[k + 1] - 0.8, 1.6, 1.6);
+  g.globalCompositeOperation = "lighter";
+  g.globalAlpha = focus ? 0.95 : 0.62;
+  for (const [c, pts] of buckets) {
+    const spr = clSprite(c === NOISE_C ? "rgba(110,106,130,0.55)" : c, r), o = spr.width / 2;
+    for (let k = 0; k < pts.length; k += 2) g.drawImage(spr, pts[k] - o, pts[k + 1] - o);
+  }
+  g.globalAlpha = 1; g.globalCompositeOperation = "source-over";
+  if (CL.sel != null) clHull(g, CL.sel);
+  if (CL.query) clDrawQuery(g);
+  if (CL.f.labels && CL.colorBy === "cluster") clDrawLabels(g, W, H);
+  for (const [i, ring] of [[CL.selPoint, "#FFFFFF"], [CL.hover, "#FFC94D"]]) {
+    if (i < 0 || !CL.pts) continue;
+    const [sx, sy] = clToScreen(P.x[i], P.y[i]);
+    g.strokeStyle = ring; g.lineWidth = 2; g.beginPath(); g.arc(sx, sy, r + 4, 0, 7); g.stroke();
+  }
+  $("#clCount").textContent = `${fmt(CL.shown)} of ${fmt(P.n)} recalls shown · zoom ${CL.view.s.toFixed(1)}×`;
+}
+
+function clHull(g, cid) {
+  // Outline the cluster's core: drop stray members far from its centre (more than 2.5× the median distance),
+  // or one outlier would stretch the outline across the whole map.
+  const P = CL.pts, lab = clLabels(), c = clClusters()[cid], all = [];
+  for (let i = 0; i < P.n; i++) if (lab[i] === cid && CL.vis[i]) all.push(i);
+  const d = all.map((i) => Math.hypot(P.x[i] - c.xy[0], P.y[i] - c.xy[1]));
+  const med = d.slice().sort((a, b) => a - b)[Math.floor(d.length / 2)] || 0;
+  const pts = all.filter((_, k) => d[k] <= 2.5 * med + 1e-6).map((i) => clToScreen(P.x[i], P.y[i]));
+  if (pts.length < 3) return;
+  pts.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const cross = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+  const lower = [], upper = [];
+  for (const p of pts) { while (lower.length >= 2 && cross(lower.at(-2), lower.at(-1), p) <= 0) lower.pop(); lower.push(p); }
+  for (const p of pts.slice().reverse()) { while (upper.length >= 2 && cross(upper.at(-2), upper.at(-1), p) <= 0) upper.pop(); upper.push(p); }
+  const hull = lower.slice(0, -1).concat(upper.slice(0, -1));
+  g.beginPath(); hull.forEach(([x, y], k) => (k ? g.lineTo(x, y) : g.moveTo(x, y))); g.closePath();
+  g.fillStyle = "rgba(255,255,255,0.05)"; g.fill();
+  g.setLineDash([6, 4]); g.strokeStyle = clClusterColor(cid); g.lineWidth = 1.5; g.stroke(); g.setLineDash([]);
+}
+
+function clDrawLabels(g, W, H) {
+  const placed = [];
+  g.font = "600 11px 'IBM Plex Mono', monospace"; g.textBaseline = "middle";
+  const cls = clClusters().slice().sort((a, b) => b.size - a.size);
+  const minSize = CL.method === "hdbscan" ? 150 / CL.view.s ** 2 : 0;
+  for (const c of cls) {
+    if (!(CL.counts.get(c.id) > 0)) continue;
+    if (CL.sel == null && c.size < minSize) continue;
+    if (CL.sel != null && c.id !== CL.sel) continue;
+    const [sx, sy] = clToScreen(c.xy[0], c.xy[1]);
+    const text = c.name.length > 34 ? c.name.slice(0, 33) + "…" : c.name;
+    const w = g.measureText(text).width + 14, h = 20, x = sx + 8, y = sy - h / 2;
+    if (x < 0 || y < 0 || x + w > W || y + h > H) continue;
+    if (placed.some((p) => x < p[0] + p[2] && x + w > p[0] && y < p[1] + p[3] && y + h > p[1])) continue;
+    placed.push([x, y, w, h]); c._box = [x, y, w, h];
+    g.fillStyle = clClusterColor(c.id); g.strokeStyle = "#121212"; g.lineWidth = 2;
+    g.beginPath(); g.arc(sx, sy, 5, 0, 7); g.fill(); g.stroke();
+    g.fillStyle = "#FFFFFF"; g.fillRect(x, y, w, h); g.strokeRect(x, y, w, h);
+    g.fillStyle = "#121212"; g.fillText(text, x + 7, y + h / 2 + 1);
+  }
+  CL.labelBoxes = placed.length ? cls.filter((c) => c._box && placed.includes(c._box)) : [];
+}
+
+function clDrawQuery(g) {
+  const q = CL.query, P = CL.pts, [qx, qy] = clToScreen(q.xy[0], q.xy[1]);
+  g.strokeStyle = "rgba(255,255,255,0.55)"; g.lineWidth = 1;
+  for (const nb of q.neighbors) { const [sx, sy] = clToScreen(P.x[nb.i], P.y[nb.i]); g.beginPath(); g.moveTo(qx, qy); g.lineTo(sx, sy); g.stroke(); }
+  // a 5-point star
+  g.beginPath();
+  for (let k = 0; k < 10; k++) { const a = -Math.PI / 2 + (k * Math.PI) / 5, rr = k % 2 ? 6 : 14; g.lineTo(qx + rr * Math.cos(a), qy + rr * Math.sin(a)); }
+  g.closePath(); g.fillStyle = "#FFC94D"; g.strokeStyle = "#121212"; g.lineWidth = 2; g.fill(); g.stroke();
+}
+
+function clNearest(sx, sy, maxPx = 8) {
+  const P = CL.pts, [wx, wy] = clToWorld(sx, sy), G = CL.grid.G, cell = Math.max(1, Math.ceil((maxPx / clScale()) * G));
+  const gx = Math.floor(wx * G), gy = Math.floor(wy * G);
+  let best = -1, bd = maxPx * maxPx;
+  for (let y = gy - cell; y <= gy + cell; y++) for (let x = gx - cell; x <= gx + cell; x++) {
+    if (x < 0 || y < 0 || x >= G || y >= G) continue;
+    for (const i of CL.grid.cells[y * G + x]) {
+      if (!CL.vis[i]) continue;
+      const [px, py] = clToScreen(P.x[i], P.y[i]), d = (px - sx) ** 2 + (py - sy) ** 2;
+      if (d < bd) { bd = d; best = i; }
+    }
+  }
+  return best;
+}
+function clClusterName(method, id) { const c = CL.sum[method][id]; return id < 0 ? (method === "hdbscan" ? "noise" : "tiny community") : c ? c.name : "?"; }
+
+function clTip(i, sx, sy) {
+  const tip = $("#clTip"), P = CL.pts;
+  if (i < 0) { tip.style.display = "none"; return; }
+  tip.innerHTML = `<div class="mono"><b>${esc(P.campno[i])}</b> · ${P.year[i] || "?"} · ${esc(P.makes[P.make[i]])}</div>
+    <div class="small">${esc(P.comps[P.comp[i]])} · ${fmt(P.units[i])} units</div>
+    <div class="small mt" style="margin-top:4px"><i class="sw" style="display:inline-block;width:10px;height:10px;border:1.5px solid #121212;background:${clClusterColor(P.hdbscan[i])}"></i>
+      HDBSCAN: ${esc(clClusterName("hdbscan", P.hdbscan[i]))}${P.hdbscan[i] >= 0 ? ` (${Math.round(P.prob[i] * 100)}%)` : ""}<br>
+      <i class="sw" style="display:inline-block;width:10px;height:10px;border:1.5px solid #121212;background:${clClusterColor(P.leiden[i])}"></i>
+      Leiden: ${esc(clClusterName("leiden", P.leiden[i]))}</div>`;
+  const card = $(".clmapcard");
+  tip.style.display = "block";
+  tip.style.left = Math.min(sx + 14, card.offsetWidth - tip.offsetWidth - 8) + "px";
+  tip.style.top = Math.min(sy + 14, card.offsetHeight - tip.offsetHeight - 8) + "px";
+}
+
+// mouse: wheel zoom about the cursor, drag pan, click select, dblclick reset
+(() => {
+  const cv = $("#clCanvas"); if (!cv) return;
+  let drag = null, moved = false;
+  cv.addEventListener("wheel", (e) => {
+    if (!CL.ready) return; e.preventDefault();
+    const rect = cv.getBoundingClientRect(), sx = e.clientX - rect.left, sy = e.clientY - rect.top;
+    const [wx, wy] = clToWorld(sx, sy);
+    CL.view.s = Math.min(60, Math.max(0.6, CL.view.s * Math.exp(-e.deltaY * 0.0015)));
+    const [nx, ny] = clToWorld(sx, sy);
+    CL.view.cx += wx - nx; CL.view.cy += wy - ny;
+    clDraw();
+  }, { passive: false });
+  cv.addEventListener("pointerdown", (e) => { drag = { x: e.clientX, y: e.clientY, cx: CL.view.cx, cy: CL.view.cy }; moved = false; cv.setPointerCapture(e.pointerId); });
+  cv.addEventListener("pointermove", (e) => {
+    if (!CL.ready) return;
+    const rect = cv.getBoundingClientRect(), sx = e.clientX - rect.left, sy = e.clientY - rect.top;
+    if (drag) {
+      const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+      if (Math.abs(dx) + Math.abs(dy) > 3) { moved = true; cv.classList.add("drag"); }
+      if (moved) { const k = clScale(); CL.view.cx = drag.cx - dx / k; CL.view.cy = drag.cy + dy / k; clTip(-1); clDraw(); return; }
+    }
+    const i = clNearest(sx, sy);
+    if (i !== CL.hover) { CL.hover = i; clDraw(); }
+    clTip(i, sx, sy);
+  });
+  cv.addEventListener("pointerup", (e) => {
+    cv.classList.remove("drag");
+    if (drag && !moved && CL.ready) {
+      const rect = cv.getBoundingClientRect(), sx = e.clientX - rect.left, sy = e.clientY - rect.top;
+      const box = (CL.labelBoxes || []).find((c) => sx >= c._box[0] && sx <= c._box[0] + c._box[2] && sy >= c._box[1] && sy <= c._box[1] + c._box[3]);
+      if (box) clSelect(CL.sel === box.id ? null : box.id);
+      else { const i = clNearest(sx, sy); if (i >= 0) clPoint(i); }
+    }
+    drag = null;
+  });
+  cv.addEventListener("pointerleave", () => { CL.hover = -1; clTip(-1); if (CL.ready) clDraw(); });
+  cv.addEventListener("dblclick", () => { CL.view = { s: 1, cx: 0.5, cy: 0.5 }; clDraw(); });
+})();
+
+function clZoomTo(xy, s) { CL.view = { s: Math.max(CL.view.s, s), cx: xy[0], cy: xy[1] }; }
+
+function clSelect(cid, zoom = true) {
+  CL.sel = cid;
+  if (cid != null) {
+    const c = clClusters()[cid];
+    if (zoom) clZoomTo(c.xy, 2.2);
+    clDetailCluster(c);
+  }
+  clList(); clDraw();
+}
+
+function clDetailCluster(c) {
+  const P = CL.pts, lab = clLabels(), other = CL.method === "hdbscan" ? "leiden" : "hdbscan";
+  const yrs = new Map(); let n = 0;
+  const otherCount = new Map();
+  for (let i = 0; i < P.n; i++) if (lab[i] === c.id) {
+    n++; if (P.year[i]) yrs.set(P.year[i], (yrs.get(P.year[i]) || 0) + 1);
+    const o = P[other][i]; otherCount.set(o, (otherCount.get(o) || 0) + 1);
+  }
+  const ymax = Math.max(1, ...yrs.values());
+  const hist = Array.from({ length: CL.yearMax - CL.yearMin + 1 }, (_, k) => {
+    const y = CL.yearMin + k, v = yrs.get(y) || 0;
+    return `<i style="height:${(v / ymax) * 100}%" title="${y}: ${v}"></i>`;
+  }).join("");
+  const tmax = Math.max(...c.terms.map((t) => t[1]), 1e-9);
+  const best = [...otherCount.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3);
+  $("#clDetail").innerHTML = `<div class="row"><i class="sw" style="display:inline-block;width:18px;height:18px;border:2px solid #121212;background:${clClusterColor(c.id)}"></i>
+      <span class="label grow">${CL.method === "hdbscan" ? "HDBSCAN cluster" : "Leiden community"} #${c.id}</span>
+      <button class="btn" id="clUnsel" style="padding:6px 10px">✕ clear</button></div>
+    <h3 class="mt">${esc(c.name)}</h3>
+    <div class="kv mt"><span>size</span><span>${fmt(c.size)} recalls · ${fmt(c.units_affected)} vehicles affected${c.do_not_drive ? ` · <span class="pill err">${c.do_not_drive} do-not-drive</span>` : ""}</span>
+      <span>cohesion</span><span>${c.cohesion.toFixed(3)} <span class="muted small">(length of the mean member vector: 1 = all identical)</span></span>
+      ${c.mean_membership != null ? `<span>mean membership</span><span>${(c.mean_membership * 100).toFixed(0)}% <span class="muted small">(how firmly HDBSCAN holds its members)</span></span>` : ""}
+      <span>years</span><span>${c.years ? `${c.years[0]}–${c.years[2]} (median ${c.years[1]})` : "—"}</span>
+      <span>top components</span><span>${c.components.map(([k, v]) => `<span class="chip">${esc(k)} ${Math.round((v / c.size) * 100)}%</span>`).join("")}</span>
+      <span>top makes</span><span>${c.makes.map(([k, v]) => `<span class="chip">${esc(k)} ${fmt(v)}</span>`).join("")}</span>
+      <span>≈ in ${other}</span><span>${best.map(([o, v]) => `<span class="chip click" data-other="${o}">${esc(clClusterName(other, o))} ${Math.round((v / n) * 100)}%</span>`).join("")}</span>
+    </div>
+    <div class="label mt">why this name (c-TF-IDF)</div>
+    ${c.terms.map(([t, s]) => `<div class="termbar"><span class="mono">${esc(t)}</span><div class="bar"><i style="width:${(s / tmax) * 100}%"></i></div></div>`).join("")}
+    <div class="label mt">recalls per report year</div><div class="hist mt">${hist}</div>
+    <div class="row small mono muted"><span class="grow">${CL.yearMin}</span><span>${CL.yearMax}</span></div>
+    <div class="label mt">closest to the centroid</div>
+    <div>${c.examples.map((id) => `<span class="chip click" data-camp="${esc(id)}">${esc(id)}${id === c.medoid ? " ★" : ""}</span>`).join("")}</div>
+    <p class="small muted">★ = the medoid: the real recall nearest the centroid, the best single "typical example".</p>`;
+  $("#clUnsel").onclick = () => clSelect(null);
+  $$("#clDetail [data-camp]").forEach((el) => el.onclick = () => clPoint(CL.pts.campno.indexOf(el.dataset.camp)));
+  $$("#clDetail [data-other]").forEach((el) => el.onclick = () => { clSetMethod(other); const o = +el.dataset.other; if (o >= 0) clSelect(o); });
+}
+
+async function clPoint(i) {
+  if (i < 0) return;
+  CL.selPoint = i; clDraw();
+  try {
+    const r = await api(`/api/clusters/point/${i}`);
+    const d = String(r.report_date || "");
+    $("#clDetail").innerHTML = `<div class="row"><span class="label grow">Recall</span><button class="btn" id="clUnsel" style="padding:6px 10px">✕ clear</button></div>
+      <h3 class="mt mono">${esc(r.campno)}</h3>
+      <div class="row">${r.do_not_drive ? '<span class="pill err">DO NOT DRIVE</span>' : ""}${r.park_outside ? '<span class="pill warn">PARK OUTSIDE</span>' : ""}
+        <span class="chip">${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6, 8)}</span><span class="chip">${esc(r.manufacturer)}</span><span class="chip">${fmt(r.units_affected)} units</span></div>
+      <p class="mt">${esc(r.text)}</p>
+      ${r.remedy ? `<p class="small muted"><b>Remedy:</b> ${esc(r.remedy)}</p>` : ""}
+      <div class="small">${r.vehicles.map((v) => `<span class="chip">${esc(v)}</span>`).join("")}${r.n_vehicles > r.vehicles.length ? ` <span class="muted">+${r.n_vehicles - r.vehicles.length} more</span>` : ""}</div>
+      <div class="kv mt"><span>HDBSCAN</span><span><span class="chip click" data-m="hdbscan" data-c="${r.hdbscan}">${esc(clClusterName("hdbscan", r.hdbscan))}</span></span>
+        <span>Leiden</span><span><span class="chip click" data-m="leiden" data-c="${r.leiden}">${esc(clClusterName("leiden", r.leiden))}</span></span></div>`;
+    $("#clUnsel").onclick = () => { CL.selPoint = -1; clSelect(null); };
+    $$("#clDetail [data-m]").forEach((el) => el.onclick = () => { const c = +el.dataset.c; if (c < 0) return; clSetMethod(el.dataset.m); clSelect(c); });
+  } catch (e) { errBox($("#clDetail"), e); }
+}
+
+function clSetMethod(m) {
+  if (CL.method === m) return;
+  CL.method = m; CL.sel = null;
+  $$("#clMethod button").forEach((b) => b.classList.toggle("on", b.dataset.v === m));
+  clFilter();
+  if (CL.query) clRenderRoute();
+}
+
+async function clLocate() {
+  const q = $("#clQ").value.trim(); if (!q) return;
+  busy($("#clQBusy"), true);
+  try {
+    const r = await api("/api/clusters/locate", { query: q });
+    CL.query = r; CL.querySet = new Set(r.similar.slice(0, 300)); CL.sel = null;
+    clZoomTo(r.xy, 2.5);
+    clRenderRoute(); clList(); clDraw();
+  } catch (e) { errBox($("#clRoute"), e); }
+  busy($("#clQBusy"), false);
+}
+
+function clRenderRoute() {
+  const r = CL.query; if (!r) return;
+  const P = CL.pts, routes = r.routes[CL.method], best = routes[0];
+  const nbLab = r.neighbors.map((nb) => P[CL.method][nb.i]);
+  const agree = nbLab.filter((l) => l === best.id).length;
+  $("#clRoute").innerHTML = `<div class="label">Where “${esc($("#clQ").value.trim())}” lands</div>
+    <p class="small mt">Embedded and compared with all ${clClusters().length} ${CL.method} centroids in ${r.ms} ms. The nearest centroid is its cluster;
+      that is the same move IVF makes to pick which lists to scan (step 7), just with centroids found by ${CL.method === "hdbscan" ? "density" : "graph communities"} instead of k-means.</p>
+    ${routes.map((x) => `<div class="routebar" data-c="${x.id}"><span><i class="sw" style="display:inline-block;width:11px;height:11px;border:1.5px solid #121212;background:${clClusterColor(x.id)}"></i>
+      ${esc(clClusterName(CL.method, x.id))}</span><div class="bar"><i style="width:${Math.max(0, x.similarity) * 100}%"></i></div><span class="mono small">${x.similarity.toFixed(3)}</span></div>`).join("")}
+    <p class="small mt">Check: <b>${agree} of its ${r.neighbors.length}</b> nearest recalls are in that cluster. The star sits at the
+      similarity-weighted average position of those ${r.neighbors.length} (lines); the 300 most similar recalls stay lit.</p>
+    <div class="mt">${r.neighbors.slice(0, 6).map((nb) => `<span class="chip click" data-i="${nb.i}">${esc(nb.campno)} · ${nb.similarity.toFixed(2)}</span>`).join("")}</div>`;
+  $$("#clRoute [data-c]").forEach((el) => el.onclick = () => clSelect(+el.dataset.c));
+  $$("#clRoute [data-i]").forEach((el) => el.onclick = () => clPoint(+el.dataset.i));
+}
+
+function clMetrics() {
+  const m = CL.sum.metrics, S = CL.sum;
+  $("#clMetrics").innerHTML = `<div class="label">How good are these clusters?</div>
+    <div class="metric"><span class="v">${m.hdbscan_vs_leiden.nmi.toFixed(2)}</span><span><b>NMI, HDBSCAN vs Leiden.</b> Knowing a recall's HDBSCAN cluster tells you this much (0–1) about its Leiden community.
+      Two very different algorithms mostly agree, so the structure is real, not an artefact of one method.</span>
+      <span class="v">${m.hdbscan_vs_leiden.ari.toFixed(2)}</span><span><b>ARI.</b> Pair-counting agreement. Lower than NMI because HDBSCAN cuts finer
+        (${S.hdbscan.length} clusters vs ${S.leiden.length} communities): one Leiden community often holds several HDBSCAN clusters.</span>
+      <span class="v">${m.leiden_modularity.toFixed(2)}</span><span><b>Leiden modularity.</b> Share of graph edges inside communities, minus what chance would give.
+        Above ~0.3 is meaningful; ${m.leiden_modularity.toFixed(2)} is a very clean split.</span>
+      <span class="v">${Math.round(m.hdbscan_noise_fraction * 100)}%</span><span><b>HDBSCAN noise.</b> Recalls in no dense crowd: one-off defects. HDBSCAN is allowed to say
+        “doesn't belong anywhere”, which k-means and Leiden never do.</span>
+      <span class="v">${m.hdbscan_vs_component.nmi.toFixed(2)}</span><span><b>NMI vs NHTSA's own component labels.</b> The clusters partly match the human taxonomy,
+        but not fully: they also split by vehicle type (motorcycles, trailers, school buses), by era, and even by the manufacturer's writing style.</span>
+    </div>`;
+}
+
+async function clRun(params, busyEl) {
+  busy(busyEl, true);
+  try {
+    await api("/api/clusters/run", params);
+    CL.ready = false; CL.sel = null; CL.selPoint = -1; CL.query = null; CL.querySet = null;
+    await clInit();
+  } catch (e) { errBox(busyEl, e); return; }
+  busy(busyEl, false);
+}
+
+$("#clBuild")?.addEventListener("click", () => clRun({}, $("#clBuildBusy")));
+$("#clRebuild")?.addEventListener("click", () => clRun({ k: +$("#ckK").value, min_cluster_size: +$("#ckMCS").value,
+  min_samples: +$("#ckMS").value, resolution: +$("#ckRes").value }, $("#clRebuildBusy")));
+$("#clMethod")?.addEventListener("click", (e) => { const b = e.target.closest("button"); if (b && CL.ready) clSetMethod(b.dataset.v); });
+$("#clColor")?.addEventListener("click", (e) => { const b = e.target.closest("button"); if (b && CL.ready) { CL.colorBy = b.dataset.v; clLegend(); clDraw(); } });
+$("#clList")?.addEventListener("click", (e) => { const it = e.target.closest("[data-c]"); if (it) { const c = +it.dataset.c; clSelect(CL.sel === c ? null : c); } });
+$("#clFind")?.addEventListener("input", () => CL.ready && clList());
+$("#clLocate")?.addEventListener("click", clLocate);
+$("#clQ")?.addEventListener("keydown", (e) => { if (e.key === "Enter") clLocate(); });
+$("#clClearQ")?.addEventListener("click", () => {
+  CL.query = null; CL.querySet = null; $("#clQ").value = ""; CL.view = { s: 1, cx: 0.5, cy: 0.5 };
+  $("#clRoute").innerHTML = `<div class="label">Where does a question land?</div><p class="muted small mt">Type a question above and press <b>Locate</b>.</p>`;
+  clDraw();
+});
+for (const [id, key, conv] of [["clY0", "y0", Number], ["clY1", "y1", Number], ["clMake", "make", Number], ["clComp", "comp", Number], ["clProb", "prob", Number]]) {
+  $("#" + id)?.addEventListener("input", (e) => {
+    if (!CL.ready) return;
+    CL.f[key] = conv(e.target.value);
+    if (key === "y0" && CL.f.y0 > CL.f.y1) { CL.f.y1 = CL.f.y0; $("#clY1").value = CL.f.y1; }
+    if (key === "y1" && CL.f.y1 < CL.f.y0) { CL.f.y0 = CL.f.y1; $("#clY0").value = CL.f.y0; }
+    if (key === "prob") $("#clProbLbl").textContent = CL.f.prob.toFixed(2);
+    clFilter();
+  });
+}
+for (const [id, key] of [["clNoise", "noise"], ["clDnd", "dnd"], ["clLabels", "labels"]]) {
+  $("#" + id)?.addEventListener("change", (e) => { if (!CL.ready) return; CL.f[key] = e.target.checked; clFilter(); });
+}
 
 // ------------------------------------------------------------------ boot
 loadOverview();

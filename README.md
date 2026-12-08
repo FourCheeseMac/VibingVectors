@@ -8,6 +8,7 @@ Built to learn from: every operation returns a step-by-step trace, and the code 
 written to be read top to bottom.
 
 * 📘 **[docs/LEARN.md](docs/LEARN.md)**: the guided tour of the concepts. Start here.
+* 🔭 **[docs/ADVANCED.md](docs/ADVANCED.md)**: the advanced dive: UMAP, HDBSCAN and Leiden clustering, and centroids, on a vibrant interactive map.
 * 🗺️ **[docs/PLAN.md](docs/PLAN.md)**: the design and the reasoning behind it.
 
 ## Quickstart
@@ -93,6 +94,16 @@ Open **http://127.0.0.1:8000** and work through the tabs from left to right:
 | **Inside HNSW** | replay a search hopping down the graph's layers |
 | **Storage** | the WAL, snapshots, compaction and a simulated crash + restart |
 | **Benchmark** | speed vs accuracy for the flat, IVF and HNSW indexes |
+| **Clusters** *(advanced)* | every recall on one map: zoom, filter, and drop a question on it (needs step 5) |
+
+### 5. Advanced: build the cluster map (optional)
+
+```powershell
+.venv\Scripts\python -m vibingvectors analyze
+```
+
+About 40 seconds. This builds a kNN graph, runs UMAP, HDBSCAN and Leiden, and computes cluster centroids and names, for the
+**Clusters** tab (you can also press *Build the map* inside the tab). Read [docs/ADVANCED.md](docs/ADVANCED.md) alongside it.
 
 Prefer the terminal? `.venv\Scripts\python -m vibingvectors tour` gives a narrated
 walk-through of the same ideas. Then read [docs/LEARN.md](docs/LEARN.md) alongside the UI.
@@ -109,8 +120,9 @@ prompt an LLM would get). To have Claude write the answers, see
 | **Embeddings** (`embeddings.py`) | all-MiniLM-L6-v2 run through ONNX Runtime with tokenise/pool/normalise done by hand · a toy "hashing" embedder for comparison |
 | **Data** (`nhtsa.py`) | 330k flat-file rows → 30.5k recalls (grouped by campaign) → 60k chunks with context headers and metadata; joins quarterly remedy-completion reports and owner-letter documents |
 | **RAG** (`rag.py`) | self-querying filters (make/model/year from the question) with relaxation · hybrid retrieval · de-dup · cited prompt · Claude (`claude-opus-5-5`) or offline extractive mode |
-| **UI** (`server.py`, `static/`) | 8 tabs: Overview · Embed · Search · Ask (RAG) · Insert/Delete · Inside HNSW (animated search path) · Storage (WAL) · Benchmark |
-| **CLI** (`__main__.py`) | `ingest serve stats search ask get insert delete checkpoint compact bench tour crash-test` |
+| **UI** (`server.py`, `static/`) | 9 tabs: Overview · Embed · Search · Ask (RAG) · Insert/Delete · Inside HNSW (animated search path) · Storage (WAL) · Benchmark · Clusters (advanced) |
+| **Clusters** (`clusters.py`) | *advanced:* exact kNN graph → UMAP (2-D map + 10-D) → HDBSCAN and Leiden → centroids, c-TF-IDF names, agreement scores; drop a query onto the map |
+| **CLI** (`__main__.py`) | `ingest serve stats search ask get insert delete checkpoint compact bench analyze tour crash-test` |
 
 Measured on the full dataset: HNSW finds **99.8%** of the true top-10 neighbours while
 computing distances to **~900** of 60,126 vectors (≈1.5%).
@@ -161,7 +173,8 @@ vibingvectors/
   ingest.py            the indexing pipeline
   rag.py               the question-answering pipeline
   bench.py             recall vs speed
+  clusters.py          advanced: kNN graph → UMAP → HDBSCAN + Leiden → centroids
   server.py, static/   web UI
 tests/                 pytest suite (no data or model download needed)
-docs/                  LEARN.md, PLAN.md
+docs/                  LEARN.md, ADVANCED.md, PLAN.md
 ```

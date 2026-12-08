@@ -174,6 +174,30 @@ def cmd_bench(args):
               f"{row['distance_computations']:>11,}")
 
 
+def cmd_analyze(args):
+    """Advanced: kNN graph -> UMAP -> HDBSCAN + Leiden -> centroids. See docs/ADVANCED.md."""
+    from .clusters import DEFAULTS, analyze
+    from .vectordb import Trace
+    db, col = _open(args)
+    params = {k: getattr(args, k) for k in DEFAULTS if getattr(args, k, None) is not None}
+    tr = Trace("analyze")
+    print("Running the clustering pipeline (first run compiles UMAP's numba code; ~2-4 min total)...")
+    s = analyze(col, tr, **params)
+    print(tr.pretty())
+    m = s["metrics"]
+    for method in ("hdbscan", "leiden"):
+        cl = s[method]
+        print()
+        print(f"{method.upper()}: {len(cl)} clusters. Largest:")
+        for c in cl[:12]:
+            comp = c["components"][0][0] if c["components"] else "?"
+            print(f"  #{c['id']:<3} {c['size']:>5} recalls  cohesion {c['cohesion']:.2f}  {c['name']:<45} [{comp}]")
+    print()
+    print(f"HDBSCAN vs Leiden: ARI {m['hdbscan_vs_leiden']['ari']}, NMI {m['hdbscan_vs_leiden']['nmi']}"
+          f"  |  noise {m['hdbscan_noise_fraction']:.0%}  |  Leiden modularity {m['leiden_modularity']}")
+    print("Open the Clusters tab in `serve` to explore the map.")
+
+
 # ---------------------------------------------------------------------------- the tour
 def _pause(args, msg=""):
     if msg:
@@ -386,6 +410,14 @@ def main(argv=None):
     s.add_argument("--no-pause", action="store_true")
     s.add_argument("--embedder", default="minilm", choices=["minilm", "hashing"])
     s.set_defaults(fn=cmd_tour)
+
+    s = sub.add_parser("analyze", help="advanced: UMAP + HDBSCAN + Leiden cluster map")
+    s.add_argument("--k", type=int, help="neighbours in the kNN graph (default 30)")
+    s.add_argument("--min-cluster-size", dest="min_cluster_size", type=int, help="HDBSCAN (default 40)")
+    s.add_argument("--min-samples", dest="min_samples", type=int, help="HDBSCAN (default 10)")
+    s.add_argument("--resolution", type=float, help="Leiden (default 1.0; higher = more communities)")
+    s.add_argument("--seed", type=int)
+    s.set_defaults(fn=cmd_analyze)
 
     sub.add_parser("crash-test").set_defaults(fn=cmd_crash_test)
 
