@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "vibingvectors",
+      "runtimeExecutable": ".venv/Scripts/python",
+      "runtimeArgs": ["-m", "vibingvectors", "serve", "--port", "8000"],
+      "port": 8000
+    }
+  ]
+}
