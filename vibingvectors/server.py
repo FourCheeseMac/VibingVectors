@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import random
 import threading
 import time
@@ -16,7 +17,7 @@ from typing import Any
 
 import numpy as np
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -24,7 +25,8 @@ from .clusters import ANALYSIS_DIR, ClusterMap
 from .embeddings import get_embedder
 from .ingest import COLLECTION, DEFAULT_DB
 from .nhtsa import RECALL_TYPES
-from .rag import RAGPipeline, claude_available
+from . import llm as llmlib
+from .rag import RAGPipeline
 from .vectordb import Collection, Trace, VectorDB
 from .vectordb.distance import normalize
 
@@ -47,6 +49,8 @@ class State:
 
     def __init__(self, db_path: Path):
         self.lock = threading.RLock()
+        self.db_path = Path(db_path)
+        self.llm = llmlib.LLMConfig()
         self.db = VectorDB(db_path)
         self.col: Collection | None = None
         self.rag: RAGPipeline | None = None
@@ -73,7 +77,13 @@ class State:
         self.open_trace = tr.to_dict()
         self.embedder = get_embedder("hashing" if str(self.col.config.get("embedder", "")).startswith("hash")
                                      else "minilm")
-        self.rag = RAGPipeline(self.col, self.embedder)
+        self.llm = llmlib.resolve(self.db_path)
+        self.rag = RAGPipeline(self.col, self.embedder, self.llm)
+
+    def set_llm(self, cfg: "llmlib.LLMConfig") -> None:
+        self.llm = cfg
+        if self.rag:
+            self.rag.llm = cfg
 
     def recalls(self) -> dict[str, dict]:
         if self._recalls is None:
@@ -113,6 +123,10 @@ def _years(ys: list[int]) -> str:
     return "" if not ys else str(ys[0]) if ys[0] == ys[-1] else f"{ys[0]}–{ys[-1]}"
 
 
+def _jsonable(o: Any) -> Any:
+    return o.item() if hasattr(o, "item") else o.tolist() if hasattr(o, "tolist") else str(o)
+
+
 def brief(rec: dict[str, Any]) -> dict[str, Any]:
     m = rec.get("metadata") or {}
     keep = ("campno", "chunk_type", "makes", "year_min", "year_max", "component", "report_date",
@@ -145,6 +159,18 @@ class AskReq(BaseModel):
     mode: str = "hybrid"
     llm: str = "auto"
     auto_filter: bool = True
+
+
+class LLMReq(BaseModel):
+    provider: str = "custom"
+    protocol: str | None = None
+    base_url: str | None = None
+    model: str | None = None
+    api_key: str | None = None          # kept in server memory only, never written to disk
+    temperature: float | None = None
+    max_tokens: int | None = None
+    offline: bool = False
+    save: bool = True
 
 
 class InsertReq(BaseModel):
@@ -202,7 +228,7 @@ def create_app(db_path: Path | None = None) -> FastAPI:
                 return {"ready": False, "db_path": str(db_path)}
             s = st.col.stats()
             return {"ready": True, "db_path": str(db_path), "stats": s, "open_trace": st.open_trace,
-                    "claude": claude_available(), "samples": SAMPLE_QUESTIONS,
+                    "llm": st.llm.public(), "samples": SAMPLE_QUESTIONS,
                     "top_makes": st.col.facet("makes", 30), "top_components": st.col.facet("component", 15),
                     "recall_types": RECALL_TYPES}
 
@@ -270,6 +296,88 @@ def create_app(db_path: Path | None = None) -> FastAPI:
             r = st.rag.ask(req.question, k=req.k, mode=req.mode, llm=req.llm, auto_filter=req.auto_filter)
             r["hits"] = [brief(h) for h in r["hits"]]
             return r
+
+    @app.post("/api/ask/stream")
+    def ask_stream(req: AskReq):
+        """Server-Sent Events: 'prepared' (steps 1-5) at once, then 'token' events as the model writes,
+        then 'done'. The database lock is released before the (possibly slow) model call."""
+        with st.lock:
+            st.need()
+            rag = st.rag
+            prep = rag.prepare(req.question, k=req.k, mode=req.mode, auto_filter=req.auto_filter)
+        use_llm = req.llm != "offline" and rag.llm.enabled
+        q: queue.Queue = queue.Queue()
+
+        def work():
+            try:
+                q.put(("done", rag.generate(prep, llm=req.llm, on_token=lambda t: q.put(("token", t)))))
+            except Exception as e:  # noqa: BLE001 -- report anything to the browser
+                q.put(("error", f"{type(e).__name__}: {e}"))
+
+        threading.Thread(target=work, daemon=True).start()
+
+        def sse(event: str, data: Any) -> str:
+            return f"event: {event}\ndata: {json.dumps(data, default=_jsonable)}\n\n"
+
+        def events():
+            yield sse("prepared", {**prep, "hits": [brief(h) for h in prep["hits"]],
+                                   "llm": rag.llm.public() if use_llm else None})
+            while True:
+                kind, payload = q.get()
+                if kind == "token":
+                    yield sse("token", {"t": payload})
+                elif kind == "done":
+                    yield sse("done", {**payload, "timings": prep["timings"]})
+                    return
+                else:
+                    yield sse("error", {"message": payload})
+                    return
+
+        return StreamingResponse(events(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    # ------------------------------------------------------------------ LLM settings
+    def _cfg_from(req: LLMReq) -> llmlib.LLMConfig:
+        if req.offline:
+            return llmlib.LLMConfig(source="UI settings (offline)")
+        fields = {k: v for k, v in req.model_dump().items()
+                  if k in ("protocol", "base_url", "model", "temperature", "max_tokens") and v not in (None, "")}
+        cfg = llmlib.from_preset(req.provider, **fields)
+        if req.api_key:
+            cfg.api_key = req.api_key
+        elif not cfg.api_key and st.llm.base_url == cfg.base_url:
+            cfg.api_key = st.llm.api_key          # keep a key typed earlier for the same endpoint
+        if not cfg.base_url:
+            raise HTTPException(400, "base_url is required for a custom endpoint")
+        cfg.source = "UI settings"
+        return cfg
+
+    @app.get("/api/llm")
+    def llm_get():
+        presets = {k: {**v, "key_set": bool(v.get("key_env") and os.environ.get(v["key_env"]))}
+                   for k, v in llmlib.PRESETS.items()}
+        return {"config": st.llm.public(), "presets": presets, "detected": llmlib.detect_local()}
+
+    @app.post("/api/llm/test")
+    def llm_test(req: LLMReq):
+        cfg = _cfg_from(req)
+        t = time.perf_counter()
+        try:
+            models = llmlib.list_models(cfg)
+            return {"ok": True, "models": models[:200], "ms": round((time.perf_counter() - t) * 1000, 1),
+                    "endpoint": cfg.base_url + "/models"}
+        except llmlib.LLMError as e:
+            return {"ok": False, "error": str(e), "endpoint": cfg.base_url + "/models"}
+
+    @app.post("/api/llm")
+    def llm_set(req: LLMReq):
+        cfg = _cfg_from(req)
+        saved = None
+        if req.save:
+            st.db_path.mkdir(parents=True, exist_ok=True)
+            saved = str(llmlib.save(cfg, st.db_path))
+        st.set_llm(cfg)
+        return {"config": cfg.public(), "saved_to": saved}
 
     # ------------------------------------------------------------------ writes
 

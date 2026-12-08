@@ -138,7 +138,9 @@ async function loadOverview() {
   }
   const s = j.stats, h = s.indexes.hnsw;
   $("#statusPills").innerHTML = `<span class="pill lav">${fmt(s.live)} vectors</span><span class="pill">${s.dim}-d · ${esc(s.metric)}</span>
-    <span class="pill">${esc(s.embedder || "")}</span>${j.claude ? '<span class="pill ok">Claude: on</span>' : '<span class="pill off" title="run `ant auth login` or set ANTHROPIC_API_KEY, then restart">Claude: offline mode</span>'}`;
+    <span class="pill">${esc(s.embedder || "")}</span>${j.llm && j.llm.base_url ? `<span class="pill ok" title="${esc(j.llm.source)}">LLM: ${esc(j.llm.label)} · ${esc(j.llm.model || "first available")}</span>`
+      : `<span class="pill off" title="${esc(j.llm?.source || "")}. Set one up in the Ask tab → Model settings">LLM: offline mode</span>`}`;
+  LLM.cfg = j.llm; llmPill();
   $("#ovStats").innerHTML = [
     statTile("chunks (live vectors)", fmt(s.live), `${fmt(s.tombstones)} tombstoned · ${fmt(s.slots)} slots used`),
     statTile("vector memory", s.vector_mb + " MB", `${fmt(s.live)} × ${s.dim} × 4 bytes (float32)`),
@@ -250,35 +252,171 @@ function stage(n, title, inner, sub) {
     ${sub ? `<p class="small muted">${sub}</p>` : ""}${inner}</div></div></div>`;
 }
 async function runAsk() {
-  const out = $("#aOut");
-  out.innerHTML = '<div class="card"><span class="spinner"></span> retrieving' + (segVal("aLLM") !== "offline" ? " and generating…" : "…") + "</div>";
+  const out = $("#aOut"), offline = segVal("aLLM") === "offline";
+  out.innerHTML = '<div class="card"><span class="spinner"></span> retrieving…</div>';
+  const body = { question: $("#aQ").value, k: +$("#aK").value, mode: segVal("aMode"), llm: segVal("aLLM"), auto_filter: $("#aAuto").checked };
+  let j = null, text = "";
   try {
-    const j = await api("/api/ask", { question: $("#aQ").value, k: +$("#aK").value, mode: segVal("aMode"), llm: segVal("aLLM"), auto_filter: $("#aAuto").checked });
-    const a = j.analysis, t = j.timings;
-    const found = [a.makes.length ? "makes " + a.makes.join(", ") : "", a.models.length ? "models " + a.models.join(", ") : "", a.years.length ? "years " + a.years.join(", ") : ""].filter(Boolean).join(" · ");
-    let html = stage(1, "Understand the question",
-      `<div class="kv"><span>found</span><span>${found ? esc(found) : "no makes/years — pure semantic search"}</span>
-       <span>filter used</span><span><code>${esc(j.filter ? JSON.stringify(j.filter) : "none")}</code> (${esc(j.filter_label)})</span>
-       ${j.relaxed.length ? `<span>relaxed</span><span>${j.relaxed.map((r) => `“${esc(r.filter)}” matched only ${r.results} chunks → loosened`).join("; ")}</span>` : ""}</div>`,
-      `Facts in the question (makes, models, years) become hard metadata filters, because embeddings treat “2016” and “2008” as nearly the same. (${t.understand_ms.toFixed(0)} ms)`);
-    html += stage(2, "Embed the question",
-      `<p class="mono small">[${j.query_vector_preview.map((x) => x.toFixed(3)).join(", ")}, … 368 more]</p>`,
-      `Same model as the documents — vectors from different models live in different spaces and can't be compared. (${t.embed_ms.toFixed(0)} ms)`);
-    html += stage(3, "Retrieve + de-duplicate",
-      `<details><summary>search trace</summary>${renderTrace(j.trace, "retrieval")}</details><div class="mt">${renderHits(j.hits, { cite: true })}</div>`,
-      `${j.hits_before_dedupe} chunks came back from ${esc(segVal("aMode"))} search; keeping the best chunk per recall leaves ${j.hits.length} sources. (${t.search_ms.toFixed(0)} ms)`);
-    html += stage(4, "Build the prompt",
-      `<details><summary>system prompt</summary><pre class="box">${esc(j.prompt.system)}</pre></details>
-       <details open><summary>user message (sources + question)</summary><pre class="box">${esc(j.prompt.user)}</pre></details>`,
-      `≈${fmt(j.prompt.approx_tokens)} tokens. The model only sees what's in here — that's the whole trick.`);
-    const ansHtml = esc(j.answer).replace(/\[(\d+)\]/g, (m, n) => { const h = j.hits[+n - 1]; return h ? `<span class="cite" data-rec="${esc(h.id)}" title="${esc(h.id)}">${n}</span>` : m; });
-    html += stage(5, "Generate the answer",
-      `${j.error ? `<div class="warnbox mb">${esc(j.error)}</div>` : ""}<div class="answer">${ansHtml}</div>
-       <div class="row mt"><span class="pill lav">${esc(j.model)}</span>${j.usage ? `<span class="pill">${fmt(j.usage.input_tokens)} in / ${fmt(j.usage.output_tokens)} out tokens</span>` : ""}<span class="pill">${t.generate_ms.toFixed(0)} ms</span></div>`,
-      j.model.startsWith("offline") ? "No LLM configured, so this is an extractive answer: the top passages verbatim. Run <code>ant auth login</code> (or set ANTHROPIC_API_KEY) and restart to have Claude write the answer." : "Claude writes from the sources only and cites them. Click a citation to open the source.");
-    out.innerHTML = html;
-  } catch (e) { errBox(out, e); }
+    const r = await fetch("/api/ask/stream", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    if (!r.ok) { const e = await r.json().catch(() => ({})); throw new Error(typeof e.detail === "string" ? e.detail : JSON.stringify(e.detail || r.statusText)); }
+    // Server-Sent Events over fetch: "event: <name>\ndata: <json>\n\n", read chunk by chunk as they arrive.
+    const reader = r.body.getReader(), dec = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let cut;
+      while ((cut = buf.indexOf("\n\n")) >= 0) {
+        const raw = buf.slice(0, cut); buf = buf.slice(cut + 2);
+        const ev = (raw.match(/^event: (.*)$/m) || [])[1], data = JSON.parse((raw.match(/^data: (.*)$/m) || [, "null"])[1]);
+        if (ev === "prepared") { j = data; out.innerHTML = askStages(j) + askStage5(j, offline); }
+        else if (ev === "token") {
+          text += data.t;
+          const a = $("#aAnswer");
+          // local "thinking" models stream <think>…</think> first: hide it live (it moves to a details box at the end)
+          const visible = text.replace(/<think>[\s\S]*?(<\/think>\s*|$)/g, "");
+          if (a) a.textContent = visible || (text.includes("<think>") ? "thinking…" : "");
+        }
+        else if (ev === "done") { $("#aStage5").outerHTML = askStage5({ ...j, ...data }, offline, true); }
+        else if (ev === "error") throw new Error(data.message);
+      }
+    }
+  } catch (e) { if (j) $("#aStage5").insertAdjacentHTML("afterbegin", `<div class="errbox">${esc(e.message)}</div>`); else errBox(out, e); }
 }
+
+function askStages(j) {
+  const a = j.analysis, t = j.timings;
+  const found = [a.makes.length ? "makes " + a.makes.join(", ") : "", a.models.length ? "models " + a.models.join(", ") : "", a.years.length ? "years " + a.years.join(", ") : ""].filter(Boolean).join(" · ");
+  let html = stage(1, "Understand the question",
+    `<div class="kv"><span>found</span><span>${found ? esc(found) : "no makes/years — pure semantic search"}</span>
+     <span>filter used</span><span><code>${esc(j.filter ? JSON.stringify(j.filter) : "none")}</code> (${esc(j.filter_label)})</span>
+     ${j.relaxed.length ? `<span>relaxed</span><span>${j.relaxed.map((r) => `“${esc(r.filter)}” matched only ${r.results} chunks → loosened`).join("; ")}</span>` : ""}</div>`,
+    `Facts in the question (makes, models, years) become hard metadata filters, because embeddings treat “2016” and “2008” as nearly the same. (${t.understand_ms.toFixed(0)} ms)`);
+  html += stage(2, "Embed the question",
+    `<p class="mono small">[${j.query_vector_preview.map((x) => x.toFixed(3)).join(", ")}, … 368 more]</p>`,
+    `Same model as the documents — vectors from different models live in different spaces and can't be compared. (${t.embed_ms.toFixed(0)} ms)`);
+  html += stage(3, "Retrieve + de-duplicate",
+    `<details><summary>search trace</summary>${renderTrace(j.trace, "retrieval")}</details><div class="mt">${renderHits(j.hits, { cite: true })}</div>`,
+    `${j.hits_before_dedupe} chunks came back from ${esc(segVal("aMode"))} search; keeping the best chunk per recall leaves ${j.hits.length} sources. (${t.search_ms.toFixed(0)} ms)`);
+  html += stage(4, "Build the prompt",
+    `<details><summary>system prompt</summary><pre class="box">${esc(j.prompt.system)}</pre></details>
+     <details open><summary>user message (sources + question)</summary><pre class="box">${esc(j.prompt.user)}</pre></details>`,
+    `≈${fmt(j.prompt.approx_tokens)} tokens. The model only sees what's in here — that's the whole trick.`);
+  return html;
+}
+
+function askStage5(j, offline, done = false) {
+  const live = j.llm && !offline;
+  let inner;
+  if (!done) {
+    inner = live ? `<div class="row small muted mb"><span class="spinner"></span> sending the prompt to <b>${esc(j.llm.label)}</b> · ${esc(j.llm.model || "first available model")}
+        → <code>POST ${esc(j.llm.base_url)}${j.llm.protocol === "anthropic" ? "/messages" : "/chat/completions"}</code></div><div class="answer" id="aAnswer"></div>`
+      : '<div class="row small muted"><span class="spinner"></span> building the extractive answer…</div>';
+  } else {
+    const t = j.timings;
+    const ansHtml = esc(j.answer).replace(/\[(\d+)\]/g, (m, n) => { const h = j.hits[+n - 1]; return h ? `<span class="cite" data-rec="${esc(h.id)}" title="${esc(h.id)}">${n}</span>` : m; });
+    inner = `${j.error ? `<div class="warnbox mb">${esc(j.error)}</div>` : ""}
+      ${j.thinking ? `<details class="mb"><summary>model's reasoning (${fmt(j.thinking.length)} chars, not shown to users)</summary><pre class="box">${esc(j.thinking)}</pre></details>` : ""}
+      <div class="answer">${ansHtml}</div>
+      <div class="row mt"><span class="pill lav">${esc(j.model)}</span>${j.protocol ? `<span class="pill">${esc(j.protocol === "anthropic" ? "/messages" : "/chat/completions")}</span>` : ""}
+        ${j.usage && j.usage.output_tokens != null ? `<span class="pill">${fmt(j.usage.input_tokens)} in / ${fmt(j.usage.output_tokens)} out tokens</span>` : ""}
+        ${j.ttft_ms ? `<span class="pill">first token ${fmt(Math.round(j.ttft_ms))} ms</span>` : ""}<span class="pill">${fmt(Math.round(t.generate_ms))} ms total</span>
+        ${j.stop_reason ? `<span class="pill">stop: ${esc(j.stop_reason)}</span>` : ""}</div>`;
+  }
+  const sub = !live ? `No model in use, so this is an extractive answer: the top passages verbatim. Open <b>Model settings</b> above to point at any chat endpoint (a local Ollama or LM Studio works).`
+    : "The model writes from the sources only and cites them; tokens stream in as they are generated. Click a citation to open the source.";
+  return `<div id="aStage5">${stage(5, "Generate the answer", inner, sub)}</div>`;
+}
+
+// ------------------------------------------------------------------ model settings (any chat endpoint)
+const LLM = { presets: {}, cfg: null, provider: "custom" };
+
+async function llmLoad() {
+  try {
+    const j = await api("/api/llm");
+    LLM.presets = j.presets; LLM.cfg = j.config;
+    $("#llmPresets").innerHTML = Object.entries(j.presets).map(([k, p]) => `<button class="chip click" data-p="${k}">${esc(p.label)}${p.key_set ? " ✓" : ""}</button>`).join("");
+    $("#llmDetected").innerHTML = j.detected.length
+      ? "Running on this computer: " + j.detected.map((d) => `<button class="chip click" data-p="${d.provider}">✓ ${esc(d.label)} · ${d.models.length} models</button>`).join("")
+      : "No local server found on the usual ports (Ollama 11434, LM Studio 1234, llama.cpp 8080, vLLM 8001).";
+    llmFill(j.config.base_url ? j.config : { provider: j.detected[0]?.provider || "ollama" });
+    llmPill();
+  } catch (e) { errBox($("#llmStatus"), e); }
+}
+
+function llmFill(c) {
+  const p = LLM.presets[c.provider] || {};
+  LLM.provider = c.provider || "custom";
+  $$("#llmPresets .chip").forEach((b) => b.classList.toggle("on", b.dataset.p === LLM.provider));
+  $$("#llmProto button").forEach((b) => b.classList.toggle("on", b.dataset.v === (c.protocol || p.protocol || "openai")));
+  $("#llmBase").value = c.base_url ?? p.base_url ?? "";
+  $("#llmModel").value = c.model ?? p.model ?? "";
+  $("#llmTemp").value = c.temperature ?? ""; $("#llmMax").value = c.max_tokens ?? "";
+  $("#llmKey").value = "";
+  $("#llmKey").placeholder = p.key_env ? `blank = use $${p.key_env}${p.key_set ? " (set ✓)" : " (not set)"}` : c.has_key ? "a key is set for this endpoint" : "none needed for local servers";
+  $("#llmNote").textContent = p.note || "";
+  llmPreview();
+}
+
+function llmForm() {
+  const num = (v) => (v === "" ? null : +v);
+  return { provider: LLM.provider, protocol: segVal("llmProto"), base_url: $("#llmBase").value.trim(), model: $("#llmModel").value.trim(),
+    api_key: $("#llmKey").value.trim() || null, temperature: num($("#llmTemp").value), max_tokens: num($("#llmMax").value) };
+}
+
+// Show the exact HTTP request this configuration produces: the whole difference between the two protocols.
+function llmPreview() {
+  const f = llmForm(), anth = f.protocol === "anthropic", base = f.base_url || "<base_url>";
+  const headers = anth ? { "x-api-key": "<key>", "anthropic-version": "2023-06-01" } : { Authorization: "Bearer <key, if any>" };
+  const msgs = anth ? { system: "<system prompt>", messages: [{ role: "user", content: "<sources + question>" }] }
+    : { messages: [{ role: "system", content: "<system prompt>" }, { role: "user", content: "<sources + question>" }] };
+  const bodyObj = { model: f.model || "<first model the server lists>", ...msgs, stream: true };
+  if (anth || f.max_tokens) bodyObj.max_tokens = f.max_tokens || 2000;
+  if (f.temperature != null) bodyObj.temperature = f.temperature;
+  $("#llmPreview").textContent = `POST ${base}${anth ? "/messages" : "/chat/completions"}\n` +
+    Object.entries(headers).map(([k, v]) => `${k}: ${v}`).join("\n") + "\n\n" + JSON.stringify(bodyObj, null, 2) +
+    `\n\n← streamed back as Server-Sent Events; each token arrives in ${anth ? "content_block_delta → delta.text" : "choices[0].delta.content"}`;
+}
+
+function llmPill() {
+  const c = LLM.cfg;
+  $("#aModelPill").innerHTML = c && c.base_url ? `<span class="pill ok" title="${esc(c.source)}">model: ${esc(c.label)} · ${esc(c.model || "first available")}</span>`
+    : `<span class="pill off" title="${esc(c?.source || "")}">model: none (offline)</span>`;
+}
+
+$("#llmToggle")?.addEventListener("click", () => {
+  const card = $("#llmCard"), open = card.style.display === "none";
+  card.style.display = open ? "" : "none";
+  if (open) llmLoad();
+});
+$("#llmPresets")?.addEventListener("click", (e) => { const b = e.target.closest("[data-p]"); if (b) llmFill({ provider: b.dataset.p }); });
+$("#llmDetected")?.addEventListener("click", (e) => { const b = e.target.closest("[data-p]"); if (b) llmFill({ provider: b.dataset.p }); });
+$("#llmProto")?.addEventListener("click", () => setTimeout(llmPreview));
+for (const id of ["llmBase", "llmModel", "llmTemp", "llmMax"]) $("#" + id)?.addEventListener("input", llmPreview);
+$("#llmTest")?.addEventListener("click", async () => {
+  busy($("#llmStatus"), true);
+  try {
+    const j = await api("/api/llm/test", llmForm());
+    if (!j.ok) { $("#llmStatus").innerHTML = `<div class="errbox">✗ ${esc(j.error)}</div>`; return; }
+    $("#llmModelList").innerHTML = j.models.map((m) => `<option value="${esc(m)}">`).join("");
+    if (!$("#llmModel").value && j.models.length) { $("#llmModel").value = j.models[0]; llmPreview(); }
+    $("#llmStatus").innerHTML = `<div class="okbox">✓ connected: <code>GET ${esc(j.endpoint)}</code> listed ${fmt(j.models.length)} models in ${j.ms} ms.
+      ${j.models.length ? "Pick one in the model box (it suggests them)." : ""}</div>`;
+  } catch (e) { errBox($("#llmStatus"), e); }
+});
+$("#llmUse")?.addEventListener("click", async () => {
+  try {
+    const j = await api("/api/llm", llmForm());
+    LLM.cfg = j.config; llmPill(); loadOverview();
+    $("#llmStatus").innerHTML = `<div class="okbox">Using <b>${esc(j.config.label)}</b> · ${esc(j.config.model || "first available model")}.
+      ${j.saved_to ? `Saved to <code>${esc(j.saved_to)}</code> (without the API key).` : ""}</div>`;
+  } catch (e) { errBox($("#llmStatus"), e); }
+});
+$("#llmOff")?.addEventListener("click", async () => {
+  try { const j = await api("/api/llm", { offline: true }); LLM.cfg = j.config; llmPill(); loadOverview();
+    $("#llmStatus").innerHTML = '<div class="okbox">Offline mode: answers are extractive, no model is called.</div>'; } catch (e) { errBox($("#llmStatus"), e); }
+});
 
 // ------------------------------------------------------------------ 4 write
 const wBody = () => ({ id: $("#wId").value.trim(), make: $("#wMake").value, model: $("#wModel").value, year: +$("#wYear").value,

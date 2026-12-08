@@ -20,8 +20,8 @@ one first if you just want to learn). The [`README`](../README.md) has the comma
                                                                                                       ▼
                          ┌────────────────────────── ASK (every question) ───────────────────────────────┐
  "Do 2017 Honda CR-Vs ──▶ query understanding ──▶ embed ──▶ search (HNSW / IVF / flat, + filters,   ──▶ prompt ──▶ LLM ──▶ answer
-  have airbag recalls?"   (pull out make/year      query     + optional BM25 hybrid)                     builder   (Claude    with
-                           as metadata filters)                                                                    or offline) [1][2] cites
+  have airbag recalls?"   (pull out make/year      query     + optional BM25 hybrid)                     builder   (any chat  with
+                           as metadata filters)                                                                    model or offline) [1][2] cites
                          └────────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -178,8 +178,10 @@ trade-off is concrete, not theoretical.
 3. **Build the prompt**: system instructions (answer only from sources, cite as
    [n], say when the sources don't answer) + numbered source blocks.
 4. **Generate**:
-   * **Claude** (`claude-opus-5-5`, streaming) if Anthropic credentials are
-     configured (`ant auth login` or `ANTHROPIC_API_KEY`).
+   * **Any chat model** over plain HTTP (`llm.py`), streaming: OpenAI-style
+     `/chat/completions` (Ollama, LM Studio, llama.cpp, vLLM, OpenAI, OpenRouter…) or
+     Anthropic-style `/messages`. Chosen by CLI flags / UI settings, `VV_LLM_*` env vars,
+     `vvdb/llm.json`, or auto-detection of a local server or a provider key.
    * **Offline mode** otherwise: no LLM; returns an extractive answer from the top
      sources *and* the exact prompt that would have been sent, so the pipeline is
      fully inspectable without an account.

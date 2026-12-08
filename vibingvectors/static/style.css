@@ -58,7 +58,7 @@ section.tab.active { display: block; animation: fade 200ms ease-out; }
 .mt { margin-top: 16px; } .mb { margin-bottom: 16px; }
 
 /* controls */
-input[type=text], input[type=number], textarea, select {
+input[type=text], input[type=number], input[type=password], textarea, select {
   font: inherit; color: var(--ink); background: var(--card); border: 2px solid var(--ink); padding: 10px 12px;
   outline: none; border-radius: 0; }
 textarea { width: 100%; min-height: 72px; resize: vertical; font-family: var(--mono); font-size: 14px; }
@@ -205,3 +205,9 @@ nav.tabs button.adv.active { background: var(--lav); }
 .metric { display: grid; grid-template-columns: 120px 1fr; gap: 4px 12px; align-items: baseline; margin-top: 10px; }
 .metric .v { font: 800 24px/1.1 "Archivo"; }
 .cllegend span:not([style])::before { display: none; }
+
+/* model settings */
+button.chip { color: var(--ink); }
+.chip.on { background: var(--lav); font-weight: 600; }
+#llmPreview { max-height: 460px; font-size: 13px; }
+#aModelPill .pill { margin-right: 2px; }

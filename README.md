@@ -108,9 +108,9 @@ About 40 seconds. This builds a kNN graph, runs UMAP, HDBSCAN and Leiden, and co
 Prefer the terminal? `.venv\Scripts\python -m vibingvectors tour` gives a narrated
 walk-through of the same ideas. Then read [docs/LEARN.md](docs/LEARN.md) alongside the UI.
 
-By default the Ask tab runs in **offline mode** (it shows what it found and the exact
-prompt an LLM would get). To have Claude write the answers, see
-[Turning on Claude](#turning-on-claude-for-the-g-in-rag).
+With no model set up, the Ask tab runs in **offline mode** (it shows what it found and the
+exact prompt an LLM would get). To have a model write the answers, local or hosted, see
+[Choosing a model](#choosing-a-model-for-the-g-in-rag).
 
 ## What's inside
 
@@ -119,10 +119,10 @@ prompt an LLM would get). To have Claude write the answers, see
 | **Vector DB** (`vibingvectors/vectordb/`) | HNSW, IVF and flat indexes · write-ahead log with checksums + crash recovery · snapshots · tombstones + compaction · Mongo-style metadata filters · BM25 keyword search · hybrid search with Reciprocal Rank Fusion |
 | **Embeddings** (`embeddings.py`) | all-MiniLM-L6-v2 run through ONNX Runtime with tokenise/pool/normalise done by hand · a toy "hashing" embedder for comparison |
 | **Data** (`nhtsa.py`) | 330k flat-file rows → 30.5k recalls (grouped by campaign) → 60k chunks with context headers and metadata; joins quarterly remedy-completion reports and owner-letter documents |
-| **RAG** (`rag.py`) | self-querying filters (make/model/year from the question) with relaxation · hybrid retrieval · de-dup · cited prompt · Claude (`claude-opus-5-5`) or offline extractive mode |
+| **RAG** (`rag.py`) | self-querying filters (make/model/year from the question) with relaxation · hybrid retrieval · de-dup · cited prompt · any chat model, local or hosted (`llm.py`: OpenAI-style `/chat/completions` or Anthropic-style `/messages`, streamed) or offline extractive mode |
 | **UI** (`server.py`, `static/`) | 9 tabs: Overview · Embed · Search · Ask (RAG) · Insert/Delete · Inside HNSW (animated search path) · Storage (WAL) · Benchmark · Clusters (advanced) |
 | **Clusters** (`clusters.py`) | *advanced:* exact kNN graph → UMAP (2-D map + 10-D) → HDBSCAN and Leiden → centroids, c-TF-IDF names, agreement scores; drop a query onto the map |
-| **CLI** (`__main__.py`) | `ingest serve stats search ask get insert delete checkpoint compact bench analyze tour crash-test` |
+| **CLI** (`__main__.py`) | `ingest serve stats search ask llm get insert delete checkpoint compact bench analyze tour crash-test` |
 
 Measured on the full dataset: HNSW finds **99.8%** of the true top-10 neighbours while
 computing distances to **~900** of 60,126 vectors (≈1.5%).
@@ -149,13 +149,55 @@ computing distances to **~900** of 60,126 vectors (≈1.5%).
 .venv\Scripts\python -m pytest
 ```
 
-### Turning on Claude for the "G" in RAG
+### Choosing a model for the "G" in RAG
 
-Without credentials, the Ask tab runs in **offline mode**: it shows the retrieved
-passages and the exact prompt an LLM would get. To have Claude write the answers,
-sign in with the `ant` CLI (`ant auth login`) or set `ANTHROPIC_API_KEY`, then
-restart `serve`. Requests use `claude-opus-5-5` at low effort, streaming, with the
-server-side refusal fallback enabled (`fallbacks="default"`).
+Any chat model works, local or hosted. Nearly every LLM server speaks one of two HTTP
+protocols, and [`llm.py`](vibingvectors/llm.py) speaks both with plain HTTP (no SDKs):
+
+| protocol | endpoint | who speaks it |
+|---|---|---|
+| `openai` | `POST {base_url}/chat/completions` | Ollama, LM Studio, llama.cpp, vLLM, OpenAI, OpenRouter, Groq, … |
+| `anthropic` | `POST {base_url}/messages` | Anthropic (Claude) |
+
+**Easiest: a local model with [Ollama](https://ollama.com).** Install it, pull a model, and
+start `serve`. It's detected automatically:
+
+```powershell
+ollama pull llama3.2
+```
+```powershell
+.venv\Scripts\python -m vibingvectors serve
+```
+
+LM Studio (port 1234), a llama.cpp server (8080) and vLLM (start it with `--port 8001`)
+are also auto-detected. Check what's found with:
+
+```powershell
+.venv\Scripts\python -m vibingvectors llm
+```
+
+**Or pick in the UI:** *Ask* tab → **⚙ Model settings**. Choose a preset or type any base URL,
+press *Test connection* to list its models, then *Use these settings*. The panel also shows
+the exact HTTP request your choice will send. Settings are saved to `vvdb/llm.json`;
+API keys are never written to disk.
+
+**Or from the command line / environment:**
+
+```powershell
+.venv\Scripts\python -m vibingvectors ask "2017 Honda CR-V airbag recalls?" --provider ollama --model llama3.2
+```
+```powershell
+$env:VV_LLM_BASE_URL = "http://127.0.0.1:1234/v1"; $env:VV_LLM_MODEL = "qwen3-8b"
+```
+
+Hosted providers read their key from the environment: `OPENAI_API_KEY` (`--provider openai`),
+`OPENROUTER_API_KEY` (`--provider openrouter`) or `ANTHROPIC_API_KEY` (`--provider anthropic`).
+Any other endpoint takes `VV_LLM_API_KEY`. Which one wins: explicit flags or UI settings, then
+`VV_LLM_*` environment variables, then `vvdb/llm.json`, then a detected local server,
+then a provider key in the environment. With none of these set, it runs in offline mode.
+
+No model handy? `python tests/fake_llm.py` runs a tiny fake server that speaks both
+protocols, on `http://127.0.0.1:9999/v1`.
 
 ## Layout
 
@@ -172,6 +214,7 @@ vibingvectors/
   nhtsa.py             NHTSA files → recalls → chunks
   ingest.py            the indexing pipeline
   rag.py               the question-answering pipeline
+  llm.py               talk to any chat model over plain HTTP (two protocols)
   bench.py             recall vs speed
   clusters.py          advanced: kNN graph → UMAP → HDBSCAN + Leiden → centroids
   server.py, static/   web UI

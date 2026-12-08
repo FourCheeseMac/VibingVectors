@@ -306,8 +306,34 @@ weights.
 3. **Retrieve** (hybrid by default) → **de-duplicate** by recall.
 4. **Build the prompt**: rules ("only use the sources, cite as [n], say if
    they don't answer") + numbered sources + question.
-5. **Generate**: Claude (`claude-opus-5-5`) if credentials exist; otherwise
-   **offline mode** returns the top passages and the exact prompt.
+5. **Generate**: send the prompt to **any chat model** and stream the answer back.
+   With no model, **offline mode** returns the top passages and the exact prompt.
+
+### The "G" is just one HTTP request
+There's no magic in calling an LLM. [`llm.py`](../vibingvectors/llm.py) does it with
+plain HTTP, and nearly every server speaks one of two dialects:
+
+```
+POST http://127.0.0.1:11434/v1/chat/completions        ← OpenAI-style (Ollama, LM Studio, vLLM, OpenAI, OpenRouter…)
+{"model": "llama3.2", "stream": true,
+ "messages": [{"role": "system", "content": "<rules>"},
+              {"role": "user",   "content": "<sources + question>"}]}
+
+POST https://api.anthropic.com/v1/messages             ← Anthropic-style (Claude)
+{"model": "claude-opus-5-5", "stream": true, "max_tokens": 2000,
+ "system": "<rules>", "messages": [{"role": "user", "content": "<sources + question>"}]}
+```
+
+The reply streams back as Server-Sent Events, one small JSON object per few tokens,
+which is why the answer appears word by word. Swapping a big hosted model for a small
+local one changes *only* that request. The retrieval, and therefore the sources, stay
+identical. That makes RAG a fair way to compare models: same evidence, different writer.
+Small local models (1–8B parameters) are noticeably worse at citing correctly and at
+saying "the sources don't say". Try the same question with two models.
+
+Some local "reasoning" models (DeepSeek-R1, Qwen3) write their thinking inside
+`<think>…</think>` tags before answering. `llm.py` moves that into a separate
+"model's reasoning" box so it doesn't end up in the answer.
 
 ### How RAG fails (and where to look)
 | symptom | usual cause | knob here |
@@ -319,8 +345,9 @@ weights.
 | fluent answer not supported by sources | prompt doesn't forbid it; weak model | system prompt, citations |
 
 **Try:** *Ask* tab with the sample questions. Open stage 4 and read the prompt —
-that's *everything* the LLM sees. To turn on real generation, run
-`ant auth login` (or set `ANTHROPIC_API_KEY`) and restart the server.
+that's *everything* the LLM sees. To turn on real generation, install
+[Ollama](https://ollama.com) and `ollama pull llama3.2` (detected automatically), or open
+**⚙ Model settings** in the Ask tab and point it at any chat endpoint.
 
 ---
 
@@ -371,7 +398,10 @@ Everything here exists in production systems, plus:
    `nhtsa.chunk_recall`. Does it help questions like "did Honda send a postcard?"
 4. Implement scalar quantisation: store `int8` vectors in the store and
    re-rank the top 50 in float32. Measure recall and memory.
-5. Make `generate_claude` stream tokens to the browser (Server-Sent Events).
+5. Run the same 10 questions through a small local model and a large hosted one
+   (`python -m vibingvectors ask "..." --provider ollama` vs `--provider openai`). Count
+   wrong citations and unsupported claims. How much of answer quality is the model,
+   and how much is retrieval?
 
 ---
 

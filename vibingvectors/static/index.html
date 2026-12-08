@@ -168,8 +168,9 @@
     <div class="card hero mb">
       <div class="label">Step 3 · Retrieval-Augmented Generation</div>
       <h2>Ask a question; watch every stage</h2>
-      <p class="lede" style="color:var(--ink)">Understand → embed → retrieve → de-duplicate → build prompt → generate. If Claude credentials
-        are set up the answer is written by Claude; otherwise <b>offline mode</b> shows the passages and the exact prompt an LLM would get.</p>
+      <p class="lede" style="color:var(--ink)">Understand → embed → retrieve → de-duplicate → build prompt → generate. The answer can come from <b>any chat model</b>:
+        a local one (Ollama, LM Studio, llama.cpp, vLLM) or a hosted one (OpenAI, OpenRouter, Anthropic…). With none set up, <b>offline mode</b>
+        shows the passages and the exact prompt a model would get.</p>
     </div>
     <div class="card mb">
       <div class="row"><input type="text" class="big grow" id="aQ" value="Are there recalls for the 2017 Honda CR-V airbags?">
@@ -177,9 +178,35 @@
       <div class="row mt" id="aSamples"></div>
       <div class="row mt">
         <div class="seg" id="aMode"><button data-v="hybrid" class="on">Hybrid</button><button data-v="vector">Vector</button><button data-v="keyword">Keyword</button></div>
-        <div class="seg" id="aLLM"><button data-v="auto" class="on">LLM: auto</button><button data-v="offline">Offline</button><button data-v="claude">Claude</button></div>
+        <div class="seg" id="aLLM"><button data-v="auto" class="on">Use model</button><button data-v="offline">Offline</button></div>
+        <span id="aModelPill"></span><button class="btn" id="llmToggle" style="padding:8px 12px">⚙ Model settings</button>
         <label class="ctl small">sources <input type="number" id="aK" value="6" min="1" max="15" style="width:70px"></label>
         <label class="check small"><input type="checkbox" id="aAuto" checked> auto-filter</label>
+      </div>
+    </div>
+    <div class="card mb" id="llmCard" style="display:none">
+      <div class="label">Model settings · any chat endpoint</div>
+      <p class="small mt">Nearly every LLM server speaks one of two HTTP protocols. <b>OpenAI-style</b> <code>POST /chat/completions</code> is the de-facto
+        standard (Ollama, LM Studio, llama.cpp, vLLM, OpenAI, OpenRouter, Groq…); <b>Anthropic-style</b> <code>POST /messages</code> is Claude's.
+        Pick a preset or type any base URL. Code: <span class="mono">vibingvectors/llm.py</span>.</p>
+      <div class="mt" id="llmPresets"></div>
+      <p class="small muted mt" id="llmDetected"></p>
+      <div class="grid g2 mt">
+        <div class="stack">
+          <label class="ctl small">protocol <div class="seg" id="llmProto"><button data-v="openai" class="on">openai · /chat/completions</button><button data-v="anthropic">anthropic · /messages</button></div></label>
+          <label class="ctl small">base URL <input type="text" id="llmBase" placeholder="http://127.0.0.1:11434/v1"></label>
+          <label class="ctl small">model <input type="text" id="llmModel" list="llmModelList" placeholder="blank = first model the server lists"><datalist id="llmModelList"></datalist></label>
+          <label class="ctl small">API key <input type="password" id="llmKey" autocomplete="off"></label>
+          <div class="grid g2"><label class="ctl small">temperature <input type="number" id="llmTemp" step="0.1" min="0" max="2" placeholder="server default"></label>
+            <label class="ctl small">max tokens <input type="number" id="llmMax" min="16" placeholder="server default"></label></div>
+          <p class="small muted" id="llmNote"></p>
+          <div class="row"><button class="btn" id="llmTest">Test connection</button><button class="btn primary" id="llmUse">Use these settings</button>
+            <button class="btn" id="llmOff">Go offline</button></div>
+          <div id="llmStatus"></div>
+          <p class="small faint">A key typed here stays in the server's memory only. To keep one, set it as an environment variable
+            (e.g. <code>OPENAI_API_KEY</code>, <code>ANTHROPIC_API_KEY</code>, or <code>VV_LLM_API_KEY</code>).</p>
+        </div>
+        <div><div class="label">the request this sends</div><pre class="box mt" id="llmPreview"></pre></div>
       </div>
     </div>
     <div id="aOut" class="stack"></div>

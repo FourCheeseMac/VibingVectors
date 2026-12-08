@@ -23,17 +23,14 @@ Every step's inputs/outputs are returned so the UI can show the whole pipeline.
 
 from __future__ import annotations
 
-import os
 import re
 import time
-from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .embeddings import Embedder
+from .llm import LLMConfig, LLMError, chat
 from .vectordb import Collection, Trace
 from .vectordb.bm25 import STOPWORDS
-
-CLAUDE_MODEL = "claude-opus-5-5"
 
 MAKE_ALIASES = {
     "CHEVY": "CHEVROLET", "VW": "VOLKSWAGEN", "MERCEDES": "MERCEDES-BENZ", "BENZ": "MERCEDES-BENZ",
@@ -209,37 +206,8 @@ def build_prompt(question: str, hits: list[dict[str, Any]]) -> tuple[str, str]:
 
 
 # ---------------------------------------------------------------------------- 6. generation
-def claude_available() -> bool:
-    """Credentials can come from an env var or an `ant auth login` profile."""
-    if os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"):
-        return True
-    return (Path.home() / ".config" / "anthropic").exists()
-
-
-def generate_claude(system: str, user: str) -> dict[str, Any]:
-    import anthropic
-
-    client = anthropic.Anthropic()
-    # Streaming avoids HTTP timeouts on long answers; get_final_message() gathers the whole reply.
-    # `fallbacks="default"`: if a safety classifier declines, the API retries on a fallback model.
-    # effort "low": answering from provided sources is a reading task, not a deep-reasoning one.
-    with client.beta.messages.stream(
-        model=CLAUDE_MODEL,
-        max_tokens=4000,
-        system=system,
-        messages=[{"role": "user", "content": user}],
-        output_config={"effort": "low"},
-        betas=["server-side-fallback-2026-07-01"],
-        fallbacks="default",
-    ) as stream:
-        msg = stream.get_final_message()
-    if msg.stop_reason == "refusal":
-        return {"answer": "The model declined to answer this request.", "model": CLAUDE_MODEL,
-                "stop_reason": "refusal"}
-    text = "".join(b.text for b in msg.content if b.type == "text")
-    return {"answer": text, "model": msg.model, "stop_reason": msg.stop_reason,
-            "usage": {"input_tokens": msg.usage.input_tokens, "output_tokens": msg.usage.output_tokens}}
-
+# The LLM call itself lives in llm.py: any OpenAI-style /chat/completions or Anthropic-style
+# /messages endpoint, local or hosted, over plain HTTP.
 
 def generate_offline(question: str, hits: list[dict[str, Any]]) -> dict[str, Any]:
     """No LLM: an *extractive* answer stitched from the top sources.
@@ -264,28 +232,41 @@ def generate_offline(question: str, hits: list[dict[str, Any]]) -> dict[str, Any
 
 
 class RAGPipeline:
-    def __init__(self, collection: Collection, embedder: Embedder):
-        self.retriever = Retriever(collection, embedder)
+    """Retrieval + prompt (needs the database) and generation (needs only the LLM) are separate
+    steps, so a server can release the database while a slow model is still writing."""
 
-    def ask(self, question: str, k: int = 6, mode: str = "hybrid", llm: str = "auto",
-            **kw: Any) -> dict[str, Any]:
+    def __init__(self, collection: Collection, embedder: Embedder, llm: LLMConfig | None = None):
+        self.retriever = Retriever(collection, embedder)
+        self.llm = llm or LLMConfig()
+
+    def prepare(self, question: str, k: int = 6, mode: str = "hybrid", **kw: Any) -> dict[str, Any]:
+        """Steps 1-5: understand, embed, retrieve, de-duplicate, build the prompt."""
         r = self.retriever.retrieve(question, k=k, mode=mode, **kw)
         system, user = build_prompt(question, r["hits"])
-        t0 = time.perf_counter()
-        use_claude = llm == "claude" or (llm == "auto" and claude_available())
-        if use_claude:
-            try:
-                gen = generate_claude(system, user)
-            except Exception as e:  # no network / bad credentials → still show the pipeline
-                gen = generate_offline(question, r["hits"])
-                gen["error"] = f"Claude call failed ({type(e).__name__}: {e}); fell back to offline mode"
-        else:
-            gen = generate_offline(question, r["hits"])
-        r["timings"]["generate_ms"] = (time.perf_counter() - t0) * 1000
         return {
             "question": question, "analysis": r["analysis"], "filter_label": r["filter_label"],
             "filter": r["filter"], "relaxed": r["relaxed"], "query_vector_preview": r["query_vector_preview"],
             "hits_before_dedupe": r["hits_before_dedupe"], "hits": r["hits"],
             "prompt": {"system": system, "user": user, "approx_tokens": (len(system) + len(user)) // 4},
-            "trace": r["trace"].to_dict() if r["trace"] else None, "timings": r["timings"], **gen,
+            "trace": r["trace"].to_dict() if r["trace"] else None, "timings": r["timings"],
         }
+
+    def generate(self, prep: dict[str, Any], llm: str = "auto",
+                 on_token: Callable[[str], None] | None = None) -> dict[str, Any]:
+        """Step 6: the configured model writes the answer; offline mode (or any failure) falls back to extractive."""
+        t0 = time.perf_counter()
+        if llm != "offline" and self.llm.enabled:
+            try:
+                gen = chat(self.llm, prep["prompt"]["system"], prep["prompt"]["user"], on_token=on_token)
+            except LLMError as e:          # server down, bad key, unknown model → still show the pipeline
+                gen = generate_offline(prep["question"], prep["hits"])
+                gen["error"] = f"{self.llm.describe()} failed: {e}. Fell back to offline mode."
+        else:
+            gen = generate_offline(prep["question"], prep["hits"])
+        prep["timings"]["generate_ms"] = (time.perf_counter() - t0) * 1000
+        return gen
+
+    def ask(self, question: str, k: int = 6, mode: str = "hybrid", llm: str = "auto",
+            on_token: Callable[[str], None] | None = None, **kw: Any) -> dict[str, Any]:
+        prep = self.prepare(question, k=k, mode=mode, **kw)
+        return {**prep, **self.generate(prep, llm=llm, on_token=on_token)}

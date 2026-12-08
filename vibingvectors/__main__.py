@@ -4,13 +4,15 @@
     serve        start the web UI (http://127.0.0.1:8000)
     stats        what's in the DB
     search       vector / keyword / hybrid search, with the trace
-    ask          the full RAG pipeline
+    ask          the full RAG pipeline (any OpenAI- or Anthropic-style chat endpoint, or offline)
+    llm          which model is configured, what's running locally, and its models
     get          show one record
     insert       add a made-up recall (shows the write path)
     delete       delete by id (shows the tombstone path)
     checkpoint   snapshot + truncate WAL
     compact      drop tombstones, rebuild indexes
     bench        recall vs. speed: flat vs HNSW vs IVF
+    analyze      advanced: UMAP + HDBSCAN + Leiden cluster map
     tour         a narrated, step-by-step walk through a tiny database
     crash-test   simulate a crash mid-write and watch recovery
 """
@@ -19,6 +21,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
 import shutil
 import sys
 import tempfile
@@ -99,8 +103,9 @@ def cmd_search(args):
 def cmd_ask(args):
     from .rag import RAGPipeline
     db, col = _open(args)
-    p = RAGPipeline(col, _embedder(col))
-    r = p.ask(args.question, k=args.k, mode=args.mode, llm=args.llm)
+    cfg = _llm_config(args)
+    p = RAGPipeline(col, _embedder(col), cfg)
+    r = p.prepare(args.question, k=args.k, mode=args.mode)
     print(f"① understood: {r['analysis']}  →  filter ({r['filter_label']}): {json.dumps(r['filter'])}")
     if r["relaxed"]:
         print(f"   relaxed: {r['relaxed']}")
@@ -111,11 +116,87 @@ def cmd_ask(args):
         print("\n④ prompt:\n" + r["prompt"]["system"] + "\n\n" + r["prompt"]["user"])
     else:
         print(f"\n④ prompt: ≈{r['prompt']['approx_tokens']} tokens (use --show-prompt to print it)")
-    print(f"\n⑤ answer ({r['model']}):\n")
-    if r.get("error"):
-        print(f"   [{r['error']}]\n")
-    print(r["answer"])
+    live = args.llm != "offline" and cfg.enabled
+    print(f"\n⑤ answer from {cfg.describe() if live else 'offline mode'}" + (f"  [{cfg.source}]" if live else "") + ":\n")
+    streamed, shown = [], [0]
+
+    def on_token(t):
+        # print as tokens arrive, hiding a reasoning model's <think>…</think> preamble
+        streamed.append(t)
+        visible = re.sub(r"<think>.*?(</think>\s*|$)", "", "".join(streamed), flags=re.S)
+        if "<think>" in "".join(streamed) and not shown[0] and not visible:
+            print("(thinking…) ", end="", flush=True)
+            shown[0] = -1
+        start = max(shown[0], 0)
+        if len(visible) > start:
+            print(visible[start:], end="", flush=True)
+            shown[0] = len(visible)
+
+    gen = p.generate(r, llm=args.llm, on_token=on_token)
+    if gen.get("error"):
+        print(f"\n   [{gen['error']}]\n")
+    print(gen["answer"] if not streamed or gen.get("error") else "")
+    meta = [f"model={gen.get('model')}"]
+    if gen.get("ttft_ms"):
+        meta.append(f"first token after {gen['ttft_ms']:.0f} ms")
+    if gen.get("usage"):
+        meta.append(f"tokens in/out={gen['usage'].get('input_tokens')}/{gen['usage'].get('output_tokens')}")
+    print("   (" + ", ".join(meta) + ")")
     print("\ntimings (ms): " + ", ".join(f"{k}={v:.0f}" for k, v in r["timings"].items()))
+
+
+def _llm_config(args):
+    from .llm import resolve
+    db_root = Path(args.db)
+    return resolve(db_root if db_root.exists() else None, provider=getattr(args, "provider", None),
+                   protocol=getattr(args, "protocol", None), base_url=getattr(args, "base_url", None),
+                   model=getattr(args, "model", None), temperature=getattr(args, "temperature", None),
+                   max_tokens=getattr(args, "max_tokens", None))
+
+
+def cmd_llm(args):
+    """Show which LLM `ask` and `serve` would use, what's running locally, and the models it offers."""
+    from .llm import PRESETS, LLMError, detect_local, list_models
+    cfg = _llm_config(args)
+    print(f"configured: {cfg.describe()}")
+    print(f"   source:   {cfg.source}")
+    if cfg.enabled:
+        path = "/messages" if cfg.protocol == "anthropic" else "/chat/completions"
+        print(f"   protocol: {cfg.protocol}  ->  POST {cfg.base_url}{path}")
+        print(f"   api key:  {'set' if cfg.api_key else 'none'}")
+        try:
+            models = list_models(cfg)
+            more = " ..." if len(models) > 15 else ""
+            print(f"   models:   {len(models)} available: {', '.join(models[:15])}{more}")
+        except LLMError as e:
+            print(f"   ✗ {e}")
+    print()
+    print("local servers on their usual ports:")
+    found = {f["provider"]: f for f in detect_local()}
+    for name, p in PRESETS.items():
+        if p.get("local"):
+            f = found.get(name)
+            status = f"{len(f['models'])} models: {', '.join(f['models'][:5])}" if f else "not running"
+            print(f"   {'✓' if f else '·'} {p['label']:<26} {p['base_url']:<28} {status}")
+    print()
+    print("hosted (key from the environment):")
+    for name, p in PRESETS.items():
+        if p.get("key_env"):
+            print(f"   {'✓' if os.environ.get(p['key_env']) else '·'} {p['label']:<26} ${p['key_env']}")
+    print()
+    print("Pick one: --provider ollama --model llama3.2   (or set VV_LLM_PROVIDER / VV_LLM_MODEL, "
+          "or use the model settings in the Ask tab)")
+
+
+def _llm_args(s):
+    from .llm import PRESETS
+    g = s.add_argument_group("LLM (any OpenAI-style /chat/completions or Anthropic-style /messages endpoint)")
+    g.add_argument("--provider", choices=[*PRESETS, "offline"], help="preset: base URL + protocol (+ key env var)")
+    g.add_argument("--base-url", dest="base_url", help="e.g. http://localhost:11434/v1")
+    g.add_argument("--model", help="model name; default = the first one the server lists")
+    g.add_argument("--protocol", choices=["openai", "anthropic"])
+    g.add_argument("--temperature", type=float)
+    g.add_argument("--max-tokens", dest="max_tokens", type=int)
 
 
 def cmd_get(args):
@@ -379,9 +460,14 @@ def main(argv=None):
     s.add_argument("question")
     s.add_argument("-k", type=int, default=6)
     s.add_argument("--mode", default="hybrid", choices=["vector", "keyword", "hybrid"])
-    s.add_argument("--llm", default="auto", choices=["auto", "claude", "offline"])
+    s.add_argument("--llm", default="auto", choices=["auto", "offline"], help="offline = skip the LLM")
     s.add_argument("--show-prompt", action="store_true")
+    _llm_args(s)
     s.set_defaults(fn=cmd_ask)
+
+    s = sub.add_parser("llm", help="show the configured LLM, local servers and models")
+    _llm_args(s)
+    s.set_defaults(fn=cmd_llm)
 
     s = sub.add_parser("get")
     s.add_argument("id")
