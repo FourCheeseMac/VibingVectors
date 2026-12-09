@@ -80,7 +80,7 @@ function renderHits(hits, opts = {}) {
     const ranks = [];
     if (h.vector_rank) ranks.push(`<span class="pill lav" title="rank in the vector results">vec #${h.vector_rank}${h.vector_score != null ? " · cos " + h.vector_score.toFixed(3) : ""}</span>`);
     if (h.keyword_rank) ranks.push(`<span class="pill" title="rank in the BM25 results">kw #${h.keyword_rank}${h.keyword_score != null ? " · bm25 " + h.keyword_score.toFixed(1) : ""}</span>`);
-    if (h.similarity != null && opts.merged) ranks.push(`<span class="pill" title="cosine to the question: the common scale used to merge collections">cos ${h.similarity.toFixed(3)}</span>`);
+    if (h.similarity != null && opts.merged && !h.vector_rank) ranks.push(`<span class="pill" title="cosine to the question: the common scale used to merge collections">cos ${h.similarity.toFixed(3)}</span>`);
     const inExact = opts.exact ? (opts.exact.includes(h.id) ? '<span class="pill ok" title="also in the exact top-k">✓ exact</span>' : '<span class="pill warn" title="not in the exact top-k — an approximation miss">≈ approx</span>') : "";
     const doc = (h.document || "").split("\n");
     return `<div class="hit"><div class="head"><span class="label">${opts.cite ? "[" + (i + 1) + "]" : "#" + (i + 1)}</span>${srcBadge(h.metadata?.source || h.source || "recalls")}
@@ -162,7 +162,8 @@ async function loadOverview() {
     return;
   }
   const s = j.stats, h = s.indexes.hnsw;
-  $("#statusPills").innerHTML = `<span class="pill lav">${fmt(s.live)} vectors</span><span class="pill">${s.dim}-d · ${esc(s.metric)}</span>
+  const total = (j.collections || []).reduce((n, c) => n + c.live, 0) || s.live;
+  $("#statusPills").innerHTML = `<span class="pill lav" title="${(j.collections || []).map((c) => c.name + ": " + fmt(c.live)).join(" · ")}">${fmt(total)} vectors · ${(j.collections || []).length || 1} sources</span><span class="pill">${s.dim}-d · ${esc(s.metric)}</span>
     <span class="pill">${esc(s.embedder || "")}</span>${j.llm && j.llm.base_url ? `<span class="pill ok" title="${esc(j.llm.source)}">LLM: ${esc(j.llm.label)} · ${esc(j.llm.model || "first available")}</span>`
       : `<span class="pill off" title="${esc(j.llm?.source || "")}. Set one up in the Ask tab → Model settings">LLM: offline mode</span>`}`;
   LLM.cfg = j.llm; llmPill();

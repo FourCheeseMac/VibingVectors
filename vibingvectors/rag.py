@@ -236,6 +236,7 @@ class Retriever:
         timings["embed_ms"] = (time.perf_counter() - t0) * 1000
 
         t0 = time.perf_counter()
+        merged_trace = Trace("retrieve")       # started now so its clock covers every source's search
         per = {}
         for n in names:
             col = self.cols[n]
@@ -248,7 +249,7 @@ class Retriever:
         timings["search_ms"] = (time.perf_counter() - t0) * 1000
 
         # one trace: each source's steps, then the merge
-        trace = Trace("retrieve") if len(names) > 1 else per[names[0]]["trace"]
+        trace = merged_trace if len(names) > 1 else per[names[0]]["trace"]
         if len(names) > 1:
             for n in names:
                 r = per[n]
