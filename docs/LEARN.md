@@ -309,6 +309,75 @@ weights.
 5. **Generate**: send the prompt to **any chat model** and stream the answer back.
    With no model, **offline mode** returns the top passages and the exact prompt.
 
+### More than one source: federated retrieval
+📄 `vibingvectors/sources.py`, `Retriever` in `vibingvectors/rag.py`
+
+Recalls are only one of NHTSA's datasets, and each one answers a different question:
+
+| collection | one document is… | answers | trust |
+|---|---|---|---|
+| `recalls` | a recall campaign | "is there a recall, and what's the fix?" | official |
+| `investigations` | an NHTSA defect probe (PE, EA, RQ, DP…) | "is the government looking into it?" | official, may still be open |
+| `bulletins` | a manufacturer's note to dealers | "is it a known problem with a dealer fix, even without a recall?" | manufacturer |
+| `complaints` | one owner's report | "is anyone else seeing this?" | **unverified** |
+| `ratings` | one vehicle's crash-test results | "how safe is it in a crash?" | official test |
+
+**Same recipe, different shapes.** Every file has its own layout (tab-separated with no
+header, CSV with a header; 11 fields, 51 fields, 140 columns), but the indexing steps
+are the ones above: *group* rows into real-world documents (6.4 million bulletin rows →
+262k bulletins, because one bulletin covering 40 vehicles is 40+ rows), *header* every
+chunk, *window* long text, and attach *metadata*. The metadata keys are the **same
+across sources** (`makes`, `years`, `component`, `report_year`…), so one filter like
+`{"makes": {"$contains": "KIA"}}` works in every collection.
+
+Three choices worth noticing:
+* **A table row becomes a sentence.** A crash rating is numbers in columns. Embedding
+  models read text, so `chunk_rating` writes the row out ("overall 5 of 5 stars; frontal
+  crash 4 stars…") and *also* keeps the stars as metadata, so "only 5-star cars" can be
+  an exact filter rather than a fuzzy match. This is called *verbalising* structured data.
+* **Index what you need, not what you have.** The complaints file includes VINs, cities,
+  dealer phone numbers and, recently, the driver's name. None of it helps answer a safety
+  question, so none of it is read into the database. Anything you index can come back
+  out in a search result or an LLM prompt.
+* **Garbage dates exist.** A few bulletins claim to be from the years 2302 and 2913.
+  Real data always has typos like these; `_pdate` treats impossible dates as unknown.
+
+**One collection per source**, not one big collection:
+* **Different indexes.** Complaints (~216k chunks by default) use **IVF**: an insert just
+  parks the vector, and k-means training runs once at the end. The small sources use **HNSW**,
+  which in pure Python costs a couple of milliseconds *per insert*.
+* **Rebuild one without touching the others.** `ingest --source complaints --since 2022`.
+* **Choose at query time** which sources to search.
+
+**Merging results is the interesting part.** Each collection returns its own top-k
+(with its own filter relaxation). To merge them you need a common scale, and the scores
+you already have don't provide one: BM25 scores depend on each collection's vocabulary,
+and RRF scores are just ranks. **Cosine similarity to the question does work**, because
+every collection was embedded by the *same model* into the *same space*. So each
+candidate gets its cosine, and then:
+
+* `mix=similarity`: the global top-k by cosine. Honest, but complaints are written the way
+  people ask questions ("my brakes feel soft and…"), so they tend to win every slot, and
+  the recall that actually answers the question gets pushed out.
+* `mix=balanced` (default): sources take turns, best-matching source first, skipping anything
+  more than 0.2 below the best cosine overall (so a junk crash-rating row doesn't get a seat
+  just because it's its source's turn). The prompt gets diverse evidence: the recall, what owners say,
+  and the dealer bulletin.
+
+The system prompt then tells the model what each kind of source is worth: a recall is
+authoritative, a complaint is one unverified story, and a bulletin is not a recall.
+**Without that, an LLM will happily report a single angry complaint as a confirmed defect.**
+
+**Why not ingest all 1.6M complaints by default?** Arithmetic: MiniLM embeds about
+230 chunks a second on a laptop CPU, so 1.6M complaints take about 2 hours. The default
+keeps the most recent ones (received 2024 or later); `ingest --source complaints --all`
+does them all. Real systems handle the same tradeoff with GPUs, smaller models, or by
+indexing only what's queried.
+
+**Try:** *Ask* tab: "What do owners say about the 2020 Kia Telluride windshield?", then
+switch *Balanced mix* to *By similarity* and see which sources disappear. Untick sources
+to search just one. *Search* tab: pick **all sources (federated)** in the collection list.
+
 ### The "G" is just one HTTP request
 There's no magic in calling an LLM. [`llm.py`](../vibingvectors/llm.py) does it with
 plain HTTP, and nearly every server speaks one of two dialects:

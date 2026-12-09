@@ -25,6 +25,7 @@ from .clusters import ANALYSIS_DIR, ClusterMap
 from .embeddings import get_embedder
 from .ingest import COLLECTION, DEFAULT_DB
 from .nhtsa import RECALL_TYPES
+from .sources import ALL_SOURCES, SOURCE_LABELS, SOURCES
 from . import llm as llmlib
 from .rag import RAGPipeline
 from .vectordb import Collection, Trace, VectorDB
@@ -41,6 +42,10 @@ SAMPLE_QUESTIONS = [
     "child car seat buckle won't unlatch",
     "engine fire risk park outside",
     "15V320000",
+    "What do owners say about the 2020 Kia Telluride windshield?",
+    "Is NHTSA investigating Tesla Autopilot?",
+    "How did the 2023 Toyota RAV4 do in crash tests?",
+    "Is there a service bulletin for a Ford 10-speed transmission harsh shift?",
 ]
 
 
@@ -52,7 +57,8 @@ class State:
         self.db_path = Path(db_path)
         self.llm = llmlib.LLMConfig()
         self.db = VectorDB(db_path)
-        self.col: Collection | None = None
+        self.col: Collection | None = None          # recalls: the collection the "inside the DB" tabs use
+        self.cols: dict[str, Collection] = {}        # every source collection, for search + RAG
         self.rag: RAGPipeline | None = None
         self.open_trace: dict | None = None
         self._recalls: dict[str, dict] | None = None
@@ -70,15 +76,29 @@ class State:
         return self._cmap
 
     def load(self) -> None:
-        if COLLECTION not in self.db.list_collections():
+        present = [n for n in ALL_SOURCES if n in self.db.list_collections()]
+        if not present:
             return
-        tr = Trace("open collection")
-        self.col = self.db.get_collection(COLLECTION, tr)
-        self.open_trace = tr.to_dict()
+        self.cols = {}
+        for n in present:
+            t = time.perf_counter()
+            tr = Trace("open collection")
+            self.cols[n] = self.db.get_collection(n, tr)
+            if n == COLLECTION:
+                self.open_trace = tr.to_dict()
+            print(f"   opened {n}: {self.cols[n].store.live_count:,} vectors in {time.perf_counter() - t:.1f}s")
+        self.col = self.cols.get(COLLECTION) or next(iter(self.cols.values()))
+        if self.open_trace is None:
+            self.open_trace = {"operation": "open collection", "steps": [], "elapsed_ms": 0, "extra": {}}
         self.embedder = get_embedder("hashing" if str(self.col.config.get("embedder", "")).startswith("hash")
                                      else "minilm")
         self.llm = llmlib.resolve(self.db_path)
-        self.rag = RAGPipeline(self.col, self.embedder, self.llm)
+        self.rag = RAGPipeline(self.cols, self.embedder, self.llm)
+
+    def source(self, name: str) -> Collection:
+        if name not in self.cols:
+            raise HTTPException(404, f"no '{name}' collection. Run: python -m vibingvectors ingest --source {name}")
+        return self.cols[name]
 
     def set_llm(self, cfg: "llmlib.LLMConfig") -> None:
         self.llm = cfg
@@ -130,10 +150,24 @@ def _jsonable(o: Any) -> Any:
 def brief(rec: dict[str, Any]) -> dict[str, Any]:
     m = rec.get("metadata") or {}
     keep = ("campno", "chunk_type", "makes", "year_min", "year_max", "component", "report_date",
-            "units_affected", "do_not_drive", "park_outside", "completion_rate", "recall_type", "manufacturer")
+            "units_affected", "do_not_drive", "park_outside", "completion_rate", "recall_type", "manufacturer",
+            # the other sources
+            "source", "doc_id", "crash", "fire", "injured", "deaths", "miles", "state", "investigation_type",
+            "open", "closed_date", "recall_campno", "comm_type", "bulletin_no", "stars_overall", "stars_frontal",
+            "stars_side", "stars_rollover", "vehicle_class")
     out = {k: v for k, v in rec.items() if k not in ("metadata", "vector")}
-    out["metadata"] = {k: m.get(k) for k in keep}
+    out["metadata"] = {k: m.get(k) for k in keep if m.get(k) is not None}
+    out["metadata"].setdefault("source", rec.get("source") or "recalls")
     return out
+
+
+def collection_summary(name: str, col: Collection) -> dict[str, Any]:
+    idx = next((k for k in col.indexes if k != "flat"), "flat")
+    return {"name": name, "label": SOURCE_LABELS.get(name, name), "live": col.store.live_count,
+            "records": col.config.get("records"), "index": idx, "since": col.config.get("since"),
+            "describe": SOURCES[name].describe if name in SOURCES else
+            "Official safety recalls (Part 573 defect reports) with remedies and completion rates.",
+            "vector_mb": round(col.store.nbytes() / 1e6, 1)}
 
 
 # Request bodies (module level so FastAPI can resolve the type hints)
@@ -144,6 +178,8 @@ class EmbedReq(BaseModel):
 
 class SearchReq(BaseModel):
     query: str
+    source: str = "recalls"           # a collection name, or "all" for federated search
+    mix: str = "balanced"
     k: int = 10
     mode: str = "vector"
     index: str | None = None
@@ -159,6 +195,8 @@ class AskReq(BaseModel):
     mode: str = "hybrid"
     llm: str = "auto"
     auto_filter: bool = True
+    sources: list[str] | None = None   # None = every loaded collection
+    mix: str = "balanced"
 
 
 class LLMReq(BaseModel):
@@ -228,6 +266,7 @@ def create_app(db_path: Path | None = None) -> FastAPI:
                 return {"ready": False, "db_path": str(db_path)}
             s = st.col.stats()
             return {"ready": True, "db_path": str(db_path), "stats": s, "open_trace": st.open_trace,
+                    "collections": [collection_summary(n, c) for n, c in st.cols.items()],
                     "llm": st.llm.public(), "samples": SAMPLE_QUESTIONS,
                     "top_makes": st.col.facet("makes", 30), "top_components": st.col.facet("component", 15),
                     "recall_types": RECALL_TYPES}
@@ -252,7 +291,13 @@ def create_app(db_path: Path | None = None) -> FastAPI:
     @app.post("/api/search")
     def search(req: SearchReq):
         with st.lock:
-            col = st.need()
+            st.need()
+            if req.source == "all":
+                return federated_search(req)
+            col = st.source(req.source)
+            index = req.index
+            if index and index not in col.indexes and index == "hnsw" and col.store.count > 50_000:
+                index = None    # building a pure-Python HNSW over 200k vectors would take many minutes
             t0 = time.perf_counter()
             qv = st.embedder.embed_one(req.query)
             embed_ms = (time.perf_counter() - t0) * 1000
@@ -264,7 +309,9 @@ def create_app(db_path: Path | None = None) -> FastAPI:
             params = {k: v for k, v in (("ef_search", req.ef_search), ("nprobe", req.nprobe)) if v}
             tr = Trace("query")
             hits = col.query(vector=qv, text=req.query, k=req.k, where=where, mode=req.mode,
-                             index=req.index, trace=tr, **params)
+                             index=index, trace=tr, **params)
+            for h in hits:
+                h["source"] = req.source
             # exact neighbours for comparison + a local 2-D map
             exact = col.query(vector=qv, k=max(req.k, 40), where=where, index="flat")
             exact_ids = [e["id"] for e in exact[:req.k]]
@@ -283,9 +330,24 @@ def create_app(db_path: Path | None = None) -> FastAPI:
             got = [h["id"] for h in hits]
             recall = (len(set(got) & set(exact_ids)) / len(exact_ids)) if (exact_ids and req.mode == "vector") else None
             return {"hits": [brief(h) for h in hits], "trace": tr.to_dict(), "embed_ms": embed_ms,
-                    "where": where, "analysis": analysis, "map": mapping,
+                    "where": where, "analysis": analysis, "map": mapping, "source": req.source,
+                    "index_used": index or next((k for k in col.indexes if k != "flat"), "flat"),
                     "query_vector_preview": [round(float(x), 4) for x in qv[:24]],
                     "exact_ids": exact_ids, "recall_vs_exact": recall}
+
+    def federated_search(req: SearchReq):
+        """Every collection at once: the same merge the RAG retriever uses (no 2-D map: the points
+        come from different collections, and 'exact' would mean a flat scan of all of them)."""
+        t0 = time.perf_counter()
+        params = {k: v for k, v in (("ef_search", req.ef_search), ("nprobe", req.nprobe)) if v}
+        r = st.rag.retriever.retrieve(req.query, k=req.k, mode=req.mode, index=req.index,
+                                      auto_filter=req.auto_filter, where=req.where, per_recall=0,
+                                      mix=req.mix, **params)
+        return {"hits": [brief(h) for h in r["hits"]], "trace": r["trace"].to_dict(),
+                "embed_ms": r["timings"]["embed_ms"], "where": r["filter"], "analysis": r["analysis"],
+                "map": None, "source": "all", "per_source": r["per_source"], "mix": req.mix,
+                "query_vector_preview": r["query_vector_preview"], "exact_ids": [], "recall_vs_exact": None,
+                "total_ms": (time.perf_counter() - t0) * 1000}
 
     # ------------------------------------------------------------------ RAG
 
@@ -293,7 +355,8 @@ def create_app(db_path: Path | None = None) -> FastAPI:
     def ask(req: AskReq):
         with st.lock:
             st.need()
-            r = st.rag.ask(req.question, k=req.k, mode=req.mode, llm=req.llm, auto_filter=req.auto_filter)
+            r = st.rag.ask(req.question, k=req.k, mode=req.mode, llm=req.llm, auto_filter=req.auto_filter,
+                           sources=req.sources, mix=req.mix)
             r["hits"] = [brief(h) for h in r["hits"]]
             return r
 
@@ -304,7 +367,8 @@ def create_app(db_path: Path | None = None) -> FastAPI:
         with st.lock:
             st.need()
             rag = st.rag
-            prep = rag.prepare(req.question, k=req.k, mode=req.mode, auto_filter=req.auto_filter)
+            prep = rag.prepare(req.question, k=req.k, mode=req.mode, auto_filter=req.auto_filter,
+                               sources=req.sources, mix=req.mix)
         use_llm = req.llm != "offline" and rag.llm.enabled
         q: queue.Queue = queue.Queue()
 
@@ -428,14 +492,23 @@ def create_app(db_path: Path | None = None) -> FastAPI:
     @app.get("/api/record/{rid:path}")
     def record(rid: str):
         with st.lock:
-            col = st.need()
-            r = col.get(rid)
+            st.need()
+            r, col = None, None
+            for col in [st.col, *[c for c in st.cols.values() if c is not st.col]]:
+                r = col.get(rid)
+                if r is not None:
+                    break
             if r is None:
                 raise HTTPException(404, f"{rid} not found (deleted, or never existed)")
+            r["source"] = col.name
             hn = col.indexes.get("hnsw")
             links = [[{"slot": n, "id": col.store.ids[n], "deleted": bool(col.store.deleted[n])}
                       for n in ns] for ns in hn.links.get(r["slot"], [])] if hn else None
-            return {"record": r, "recall": st.recalls().get(r["metadata"].get("campno")), "links": links}
+            campno = r["metadata"].get("campno") if col is st.col else r["metadata"].get("recall_campno")
+            linked = st.recalls().get(campno) if campno else None
+            if linked is None and campno:      # investigations store the 9-char campaign number
+                linked = next((v for k, v in st.recalls().items() if k.startswith(campno[:6])), None)
+            return {"record": r, "source": col.name, "recall": linked, "links": links}
 
     # ------------------------------------------------------------------ inside HNSW
 
@@ -511,6 +584,7 @@ def create_app(db_path: Path | None = None) -> FastAPI:
             st.db.close()
             st.db = VectorDB(db_path)
             st.col = None
+            st.cols = {}
             st.load()
             return {"trace": st.open_trace, "stats": st.col.stats()}
 

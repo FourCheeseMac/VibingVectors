@@ -74,7 +74,14 @@
       </div>
       <div class="stack">
         <div class="card">
-          <h3>What's in the database right now</h3>
+          <h3>Sources in the database</h3>
+          <p class="small muted">Five NHTSA datasets, one collection each. They answer different questions, so Search and Ask can
+            query any of them, or all at once.</p>
+          <div id="ovSources"></div>
+        </div>
+        <div class="card">
+          <h3>The recalls collection, up close</h3>
+          <p class="small muted">The tabs about the database's insides (Insert, HNSW, Storage, Benchmark, Clusters) all use this one.</p>
           <div id="ovStats" class="grid g2"></div>
         </div>
         <div class="card">
@@ -136,6 +143,8 @@
       <div class="row"><input type="text" class="big grow" id="sQ" value="steering wheel may come off while driving">
         <button class="btn primary" id="sGo">Search</button></div>
       <div class="row mt">
+        <label class="ctl small">collection <select id="sSource"><option value="recalls">recalls</option></select></label>
+        <div class="seg" id="sMix" style="display:none" title="how results from different collections are merged"><button data-v="balanced" class="on">Balanced</button><button data-v="similarity">By similarity</button></div>
         <div class="seg" id="sMode"><button data-v="vector" class="on">Vector</button><button data-v="keyword">Keyword</button><button data-v="hybrid">Hybrid</button></div>
         <div class="seg" id="sIndex"><button data-v="hnsw" class="on">HNSW</button><button data-v="ivf">IVF</button><button data-v="flat">Flat</button></div>
         <label class="ctl small">k <input type="number" id="sK" value="8" min="1" max="50" style="width:70px"></label>
@@ -146,7 +155,9 @@
       <details class="mt"><summary>Metadata filter (JSON)</summary>
         <p class="small muted">Mongo-style: <code>{"makes": {"$contains": "FORD"}, "year_min": {"$gte": 2015}}</code>,
           <code>{"do_not_drive": true}</code>, <code>{"$or": [...]}</code>. Fields: makes, models, years, year_min, year_max, component,
-          manufacturer, report_year, units_affected, recall_type (V/E/T/C), do_not_drive, park_outside, completion_rate, chunk_type.</p>
+          manufacturer, report_year, units_affected, recall_type (V/E/T/C), do_not_drive, park_outside, completion_rate, chunk_type.
+          Complaints add crash, fire, injured, deaths, miles, state; investigations add open, investigation_type, recall_campno;
+          bulletins add comm_type, bulletin_no; ratings add stars_overall, stars_frontal, stars_side, stars_rollover, vehicle_class.</p>
         <textarea id="sWhere" placeholder='{"makes": {"$contains": "TOYOTA"}}'></textarea>
       </details>
     </div>
@@ -176,11 +187,13 @@
       <div class="row"><input type="text" class="big grow" id="aQ" value="Are there recalls for the 2017 Honda CR-V airbags?">
         <button class="btn primary" id="aGo">Ask</button></div>
       <div class="row mt" id="aSamples"></div>
+      <div class="row mt"><span class="label">search in</span><span id="aSources"></span>
+        <div class="seg" id="aMix" title="how results from different sources are merged"><button data-v="balanced" class="on">Balanced mix</button><button data-v="similarity">By similarity</button></div></div>
       <div class="row mt">
         <div class="seg" id="aMode"><button data-v="hybrid" class="on">Hybrid</button><button data-v="vector">Vector</button><button data-v="keyword">Keyword</button></div>
         <div class="seg" id="aLLM"><button data-v="auto" class="on">Use model</button><button data-v="offline">Offline</button></div>
         <span id="aModelPill"></span><button class="btn" id="llmToggle" style="padding:8px 12px">⚙ Model settings</button>
-        <label class="ctl small">sources <input type="number" id="aK" value="6" min="1" max="15" style="width:70px"></label>
+        <label class="ctl small">passages <input type="number" id="aK" value="6" min="1" max="15" style="width:70px"></label>
         <label class="check small"><input type="checkbox" id="aAuto" checked> auto-filter</label>
       </div>
     </div>

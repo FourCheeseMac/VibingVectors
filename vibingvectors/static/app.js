@@ -42,11 +42,29 @@ function renderTrace(trace, title) {
     <span class="mono small">${trace.elapsed_ms.toFixed(1)} ms total</span></div>${rows}</div>`;
 }
 
+// one color per source (the brand's chart series, in order, then faint grey)
+const SRC = {
+  recalls: { c: "#7E5BD6", label: "recall" }, complaints: { c: "#E0A800", label: "complaint" },
+  investigations: { c: "#2E8B57", label: "investigation" }, bulletins: { c: "#2F6FC9", label: "bulletin" },
+  ratings: { c: "#8A8A8A", label: "crash rating" },
+};
+const srcBadge = (s) => { const x = SRC[s] || { c: "#8A8A8A", label: s }; return `<span class="srcb" style="--c:${x.c}">${esc(x.label)}</span>`; };
+const ymd = (d) => d ? `${String(d).slice(0, 4)}-${String(d).slice(4, 6)}-${String(d).slice(6, 8)}` : "";
+
 function metaChips(m) {
   const out = [];
+  if (m.crash) out.push('<span class="pill warn">CRASH</span>');
+  if (m.fire) out.push('<span class="pill err">FIRE</span>');
+  if (m.injured) out.push(`<span class="chip">${m.injured} injured</span>`);
+  if (m.deaths) out.push(`<span class="pill err">${m.deaths} killed</span>`);
+  if (m.investigation_type) out.push(`<span class="chip">${esc(m.investigation_type)} · ${m.open ? "open" : "closed"}</span>`);
+  if (m.recall_campno) out.push(`<span class="chip">→ recall ${esc(m.recall_campno)}</span>`);
+  if (m.comm_type) out.push(`<span class="chip">${esc(m.comm_type)}</span>`);
+  if (m.stars_overall) out.push(`<span class="chip">${"★".repeat(m.stars_overall)}${"☆".repeat(5 - m.stars_overall)} overall</span>`);
+  if (m.source && m.source !== "recalls" && m.report_date) out.push(`<span class="chip">${ymd(m.report_date)}</span>`);
   if (m.do_not_drive) out.push('<span class="pill err">DO NOT DRIVE</span>');
   if (m.park_outside) out.push('<span class="pill warn">PARK OUTSIDE</span>');
-  if (m.chunk_type) out.push(`<span class="chip">${esc(m.chunk_type)}</span>`);
+  if (m.chunk_type && (!m.source || m.source === "recalls")) out.push(`<span class="chip">${esc(m.chunk_type)}</span>`);
   if (m.makes?.length) out.push(`<span class="chip">${esc(m.makes.slice(0, 4).join(", "))}${m.makes.length > 4 ? " +" + (m.makes.length - 4) : ""}</span>`);
   if (m.year_min) out.push(`<span class="chip">${m.year_min === m.year_max ? m.year_min : m.year_min + "–" + m.year_max}</span>`);
   if (m.component) out.push(`<span class="chip">${esc(m.component)}</span>`);
@@ -62,9 +80,10 @@ function renderHits(hits, opts = {}) {
     const ranks = [];
     if (h.vector_rank) ranks.push(`<span class="pill lav" title="rank in the vector results">vec #${h.vector_rank}${h.vector_score != null ? " · cos " + h.vector_score.toFixed(3) : ""}</span>`);
     if (h.keyword_rank) ranks.push(`<span class="pill" title="rank in the BM25 results">kw #${h.keyword_rank}${h.keyword_score != null ? " · bm25 " + h.keyword_score.toFixed(1) : ""}</span>`);
+    if (h.similarity != null && opts.merged) ranks.push(`<span class="pill" title="cosine to the question: the common scale used to merge collections">cos ${h.similarity.toFixed(3)}</span>`);
     const inExact = opts.exact ? (opts.exact.includes(h.id) ? '<span class="pill ok" title="also in the exact top-k">✓ exact</span>' : '<span class="pill warn" title="not in the exact top-k — an approximation miss">≈ approx</span>') : "";
     const doc = (h.document || "").split("\n");
-    return `<div class="hit"><div class="head"><span class="label">${opts.cite ? "[" + (i + 1) + "]" : "#" + (i + 1)}</span>
+    return `<div class="hit"><div class="head"><span class="label">${opts.cite ? "[" + (i + 1) + "]" : "#" + (i + 1)}</span>${srcBadge(h.metadata?.source || h.source || "recalls")}
       <span class="id" data-rec="${esc(h.id)}">${esc(h.id)}</span>
       <span class="bar" title="score ${h.score}"><i style="width:${Math.max(4, (Math.abs(h.score) / max) * 100)}%"></i></span>
       <span class="mono small">${h.score?.toFixed ? h.score.toFixed(4) : h.score}</span>${ranks.join("")}${inExact}<span class="faint small mono">slot ${h.slot}</span></div>
@@ -83,10 +102,16 @@ async function openRecord(id) {
   body.innerHTML = '<span class="spinner"></span>'; m.classList.add("open");
   try {
     const j = await api("/api/record/" + encodeURIComponent(id));
-    const r = j.record, rc = j.recall;
-    let html = `<div class="row"><h3 class="grow" style="margin:0">${esc(r.id)}</h3><button class="btn" onclick="document.getElementById('modal').classList.remove('open')">Close</button></div>
-      <p class="small muted">Stored in slot ${r.slot}. This is one <b>chunk</b>; below is the full recall it came from.</p>
+    const r = j.record, rc = j.recall, src = j.source || "recalls";
+    let html = `<div class="row"><h3 class="grow" style="margin:0">${srcBadge(src)} ${esc(r.id)}</h3><button class="btn" onclick="document.getElementById('modal').classList.remove('open')">Close</button></div>
+      <p class="small muted">Stored in slot ${r.slot} of the <b>${esc(src)}</b> collection. This is one <b>chunk</b>${src === "recalls" ? "; below is the full recall it came from" : ""}.</p>
       <pre class="box">${esc(r.document)}</pre>`;
+    if (src !== "recalls") {
+      const skip = new Set(["models", "source", "part", "parts", "chunk_type", "doc_id"]);
+      const rows = Object.entries(r.metadata).filter(([k, v]) => !skip.has(k) && v != null && v !== "" && !(Array.isArray(v) && !v.length) && v !== false);
+      html += `<h3 class="mt">Metadata (what filters can use)</h3><div class="kv">${rows.map(([k, v]) => `<span>${esc(k)}</span><span class="small">${esc(Array.isArray(v) ? v.slice(0, 12).join(", ") : String(v))}</span>`).join("")}</div>`;
+      if (rc) html += `<p class="small mt"><b>This investigation led to a recall</b>, which is in the recalls collection:</p>`;
+    }
     if (rc) {
       const veh = Object.entries(rc.vehicles).map(([mk, ms]) => `<b>${esc(mk)}</b>: ` + Object.entries(ms).map(([md, ys]) => `${esc(md)} ${ys.length ? (ys[0] === ys[ys.length - 1] ? ys[0] : ys[0] + "–" + ys[ys.length - 1]) : ""}`).join(", ")).join("<br>");
       html += `<h3 class="mt">Recall ${esc(rc.campno)}</h3><div class="kv">
@@ -150,6 +175,19 @@ async function loadOverview() {
     statTile("WAL since snapshot", fmt(s.wal_bytes) + " B", `last LSN ${fmt(s.wal_last_lsn)}, snapshot covers ≤ ${fmt(s.snapshot_lsn)}`),
   ].join("");
   $("#ovOpenTrace").innerHTML = renderTrace(j.open_trace, "open collection");
+  SOURCES = j.collections || [];
+  $("#ovSources").innerHTML = SOURCES.map((c) => `<div class="srcrow">${srcBadge(c.name)}<div class="grow"><div><b>${esc(c.name)}</b>
+      <span class="mono small">${fmt(c.live)} chunks${c.records ? " · " + fmt(c.records) + " records" : ""} · ${esc(c.index)}${c.since ? " · " + c.since + "+" : ""}</span></div>
+      <div class="small muted">${esc(c.describe)}</div></div></div>`).join("") +
+    (SOURCES.length < 5 ? `<p class="small faint mt">Missing some? <code>python -m vibingvectors ingest</code> loads every dataset found in <code>data/</code>.</p>` : "");
+  const sel = $("#sSource"), keep = sel.value;
+  sel.innerHTML = SOURCES.map((c) => `<option value="${esc(c.name)}">${esc(c.name)} (${fmt(c.live)})</option>`).join("") +
+    (SOURCES.length > 1 ? `<option value="all">all sources (federated)</option>` : "");
+  if ([...sel.options].some((o) => o.value === keep)) sel.value = keep;
+  if (!$("#aSources").dataset.ready) {
+    $("#aSources").innerHTML = SOURCES.map((c) => `<button class="chip click on" data-src="${esc(c.name)}">${srcBadge(c.name)}</button>`).join("");
+    $("#aSources").dataset.ready = 1;
+  }
   const max = j.top_makes[0]?.[1] || 1;
   $("#ovMakes").innerHTML = j.top_makes.slice(0, 15).map(([m, n]) => `<div class="row" style="gap:8px;margin:3px 0">
     <span class="mono small" style="width:150px">${esc(m)}</span><span style="flex:1;height:14px;border:1.5px solid ${C.ink};background:${C.page};position:relative">
@@ -158,6 +196,10 @@ async function loadOverview() {
   $("#aSamples").innerHTML = j.samples.map((q) => `<span class="chip click" data-q="${esc(q)}">${esc(q)}</span>`).join("");
 }
 $("#aSamples").addEventListener("click", (e) => { const c = e.target.closest("[data-q]"); if (c) { $("#aQ").value = c.dataset.q; runAsk(); } });
+
+let SOURCES = [];
+$("#aSources").addEventListener("click", (e) => { const b = e.target.closest("[data-src]"); if (b) b.classList.toggle("on"); });
+$("#sSource").addEventListener("change", () => { $("#sMix").style.display = $("#sSource").value === "all" ? "" : "none"; });
 
 // ------------------------------------------------------------------ 1 embed
 $$("[data-pair]").forEach((c) => c.addEventListener("click", () => { const [a, b] = c.dataset.pair.split("|"); $("#embA").value = a; $("#embB").value = b; runEmbed(); }));
@@ -223,7 +265,7 @@ async function runSearch() {
   let where = null;
   const wt = $("#sWhere").value.trim();
   if (wt) { try { where = JSON.parse(wt); } catch { errBox($("#sInfo"), "Filter is not valid JSON"); return; } }
-  const body = { query: $("#sQ").value, k: +$("#sK").value, mode: segVal("sMode"), index: segVal("sIndex"), where,
+  const body = { query: $("#sQ").value, source: $("#sSource").value, mix: segVal("sMix"), k: +$("#sK").value, mode: segVal("sMode"), index: segVal("sIndex"), where,
     auto_filter: $("#sAuto").checked, ef_search: +$("#sEf").value, nprobe: +$("#sNp").value };
   $("#sInfo").innerHTML = '<span class="spinner"></span>';
   try {
@@ -231,14 +273,19 @@ async function runSearch() {
     const comps = j.trace.extra?.distance_computations;
     const total = j.trace.steps.find((s) => s.phase === "filter")?.data?.total;
     let info = `<div class="row mb">
-      <span class="pill">${body.mode} · ${body.mode === "keyword" ? "BM25" : body.index}</span>
+      <span class="pill">${esc(body.source)}</span><span class="pill">${body.mode} · ${body.mode === "keyword" ? "BM25" : (j.index_used || body.index)}</span>
+      ${j.index_used && body.mode !== "keyword" && j.index_used !== body.index ? `<span class="pill warn" title="building a pure-Python HNSW over this many vectors on demand would take many minutes">${esc(body.source)} has no ${esc(body.index)} index → used ${esc(j.index_used)}</span>` : ""}
       <span class="pill">embed ${j.embed_ms.toFixed(0)} ms</span><span class="pill">search ${j.trace.elapsed_ms.toFixed(1)} ms</span>
       ${comps ? `<span class="pill lav">${fmt(comps)} distance calcs of ${fmt(total)} vectors</span>` : ""}
       ${j.recall_vs_exact != null ? `<span class="pill ${j.recall_vs_exact >= 0.999 ? "ok" : "warn"}">recall vs exact: ${Math.round(j.recall_vs_exact * 100)}%</span>` : ""}</div>`;
     if (j.where) info += `<div class="explain mb small"><b>Filter applied:</b> <code>${esc(JSON.stringify(j.where))}</code>${j.analysis ? ` — pulled from your query: ${esc(JSON.stringify(j.analysis))}` : ""}</div>`;
+    if (j.per_source) info += `<div class="explain mb small"><b>Federated search:</b> each collection searched on its own, then merged
+      (${esc(j.mix)}) on one common scale, cosine similarity, which is comparable because every collection uses the same embedding model.<div class="mt">${j.per_source.map((p) =>
+        `${srcBadge(p.source)} <span class="mono small">${p.hits} hits · best cos ${p.best != null ? p.best.toFixed(3) : "—"}</span>`).join(" &nbsp; ")}</div></div>`;
     $("#sInfo").innerHTML = info;
-    $("#sHits").innerHTML = renderHits(j.hits, { exact: body.mode === "vector" ? j.exact_ids : null });
-    $("#sMap").innerHTML = body.mode === "keyword" ? '<p class="small muted">Keyword search has no vectors to draw — BM25 scores words, not positions.</p>' : scatter(j.map);
+    $("#sHits").innerHTML = renderHits(j.hits, { exact: body.mode === "vector" && !j.per_source ? j.exact_ids : null, merged: !!j.per_source });
+    $("#sMap").innerHTML = body.mode === "keyword" ? '<p class="small muted">Keyword search has no vectors to draw — BM25 scores words, not positions.</p>'
+      : !j.map ? '<p class="small muted">No map in federated mode: the points come from different collections. Pick one collection to see its neighbourhood.</p>' : scatter(j.map);
     $("#sTrace").innerHTML = renderTrace(j.trace, "query trace");
   } catch (e) { errBox($("#sInfo"), e); }
 }
@@ -254,7 +301,9 @@ function stage(n, title, inner, sub) {
 async function runAsk() {
   const out = $("#aOut"), offline = segVal("aLLM") === "offline";
   out.innerHTML = '<div class="card"><span class="spinner"></span> retrieving…</div>';
-  const body = { question: $("#aQ").value, k: +$("#aK").value, mode: segVal("aMode"), llm: segVal("aLLM"), auto_filter: $("#aAuto").checked };
+  const srcs = $$("#aSources [data-src].on").map((b) => b.dataset.src);
+  const body = { question: $("#aQ").value, k: +$("#aK").value, mode: segVal("aMode"), llm: segVal("aLLM"), auto_filter: $("#aAuto").checked,
+    sources: srcs.length ? srcs : null, mix: segVal("aMix") };
   let j = null, text = "";
   try {
     const r = await fetch("/api/ask/stream", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
@@ -297,8 +346,11 @@ function askStages(j) {
     `<p class="mono small">[${j.query_vector_preview.map((x) => x.toFixed(3)).join(", ")}, … 368 more]</p>`,
     `Same model as the documents — vectors from different models live in different spaces and can't be compared. (${t.embed_ms.toFixed(0)} ms)`);
   html += stage(3, "Retrieve + de-duplicate",
-    `<details><summary>search trace</summary>${renderTrace(j.trace, "retrieval")}</details><div class="mt">${renderHits(j.hits, { cite: true })}</div>`,
-    `${j.hits_before_dedupe} chunks came back from ${esc(segVal("aMode"))} search; keeping the best chunk per recall leaves ${j.hits.length} sources. (${t.search_ms.toFixed(0)} ms)`);
+    `${j.per_source && j.per_source.length > 1 ? `<div class="mb">${j.per_source.map((p) => `${srcBadge(p.source)} <span class="mono small">${p.hits} · cos ${p.best != null ? p.best.toFixed(3) : "—"}${p.filter_label !== "no filter" ? " · " + esc(p.filter_label) : ""}</span>`).join(" &nbsp; ")}</div>` : ""}
+     <details><summary>search trace</summary>${renderTrace(j.trace, "retrieval")}</details><div class="mt">${renderHits(j.hits, { cite: true, merged: j.per_source && j.per_source.length > 1 })}</div>`,
+    j.per_source && j.per_source.length > 1
+      ? `Each of ${j.per_source.length} collections was searched (${esc(segVal("aMode"))}, best chunk per document); ${j.hits_before_dedupe} chunks came back. They're merged ${j.mix === "balanced" ? "by taking turns (best source first, skipping anything far less similar than the top hit)" : "by cosine similarity alone"} into ${j.hits.length} passages. (${t.search_ms.toFixed(0)} ms)`
+      : `${j.hits_before_dedupe} chunks came back from ${esc(segVal("aMode"))} search; keeping the best chunk per document leaves ${j.hits.length} passages. (${t.search_ms.toFixed(0)} ms)`);
   html += stage(4, "Build the prompt",
     `<details><summary>system prompt</summary><pre class="box">${esc(j.prompt.system)}</pre></details>
      <details open><summary>user message (sources + question)</summary><pre class="box">${esc(j.prompt.user)}</pre></details>`,

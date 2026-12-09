@@ -48,6 +48,17 @@ def _open(args, trace=None):
     return db, db.get_collection(COLLECTION, trace)
 
 
+def _open_sources(args, names=None):
+    """Every source collection present (or just `names`), for federated search and RAG."""
+    from .sources import ALL_SOURCES
+    from .vectordb import VectorDB
+    db = VectorDB(args.db)
+    have = [n for n in ALL_SOURCES if n in db.list_collections() and (not names or n in names)]
+    if not have:
+        sys.exit(f"No matching collections in {args.db}. Run: python -m vibingvectors ingest")
+    return db, {n: db.get_collection(n) for n in have}
+
+
 def _embedder(col):
     from .embeddings import get_embedder
     return get_embedder("hashing" if str(col.config.get("embedder", "")).startswith("hash") else "minilm")
@@ -58,7 +69,10 @@ def _print_hits(hits, width=110):
         m = h["metadata"]
         ranks = " ".join(x for x in [f"vec#{h['vector_rank']}" if h.get("vector_rank") else "",
                                      f"kw#{h['keyword_rank']}" if h.get("keyword_rank") else ""] if x)
-        print(f"\n[{i}] {h['id']}  score={h['score']:.4f}  {ranks}")
+        src = {"recalls": "RECALL", "complaints": "COMPLAINT", "investigations": "INVESTIGATION",
+               "bulletins": "BULLETIN", "ratings": "RATING"}.get(m.get("source", "recalls"), "")
+        sim = f"  cos={h['similarity']:.3f}" if h.get("similarity") is not None else ""
+        print(f"\n[{i}] {src} {h['id']}  score={h['score']:.4f}{sim}  {ranks}")
         print(f"    {', '.join(m.get('makes', [])[:4])} {m.get('year_min') or ''}-{m.get('year_max') or ''} · "
               f"{m.get('component')}" + ("  ⚠ DO NOT DRIVE" if m.get("do_not_drive") else ""))
         body = (h["document"] or "").split("\n", 1)[-1]
@@ -68,7 +82,8 @@ def _print_hits(hits, width=110):
 def cmd_ingest(args):
     from .ingest import ingest
     ingest(db_path=args.db, data_dir=args.data, since=args.since, limit=args.limit,
-           embedder_name=args.embedder, index=args.index, M=args.M, ef_construction=args.ef_construction)
+           embedder_name=args.embedder, index=args.index, M=args.M, ef_construction=args.ef_construction,
+           sources=args.source, everything=args.all)
 
 
 def cmd_serve(args):
@@ -88,11 +103,22 @@ def cmd_stats(args):
 
 def cmd_search(args):
     from .vectordb import Trace
-    db, col = _open(args)
-    emb = _embedder(col)
     where = json.loads(args.where) if args.where else None
-    tr = Trace("query")
     params = {k: v for k, v in (("ef_search", args.ef), ("nprobe", args.nprobe)) if v}
+    if args.source == "all":
+        from .rag import Retriever
+        db, cols = _open_sources(args)
+        r = Retriever(cols, _embedder(next(iter(cols.values())))).retrieve(
+            args.query, k=args.k, mode=args.mode, index=args.index, where=where, auto_filter=False,
+            per_recall=0, mix=args.mix, **params)
+        _print_hits(r["hits"])
+        print()
+        print(r["trace"].pretty())
+        return
+    db, cols = _open_sources(args, [args.source])
+    col = cols[args.source]
+    emb = _embedder(col)
+    tr = Trace("query")
     hits = col.query(vector=emb.embed_one(args.query), text=args.query, k=args.k, where=where,
                      mode=args.mode, index=args.index, trace=tr, **params)
     _print_hits(hits)
@@ -102,10 +128,11 @@ def cmd_search(args):
 
 def cmd_ask(args):
     from .rag import RAGPipeline
-    db, col = _open(args)
+    db, cols = _open_sources(args, args.sources)
     cfg = _llm_config(args)
-    p = RAGPipeline(col, _embedder(col), cfg)
-    r = p.prepare(args.question, k=args.k, mode=args.mode)
+    p = RAGPipeline(cols, _embedder(next(iter(cols.values()))), cfg)
+    r = p.prepare(args.question, k=args.k, mode=args.mode, mix=args.mix)
+    print(f"   searching: {', '.join(cols)}" + (f" (mix: {args.mix})" if len(cols) > 1 else ""))
     print(f"① understood: {r['analysis']}  →  filter ({r['filter_label']}): {json.dumps(r['filter'])}")
     if r["relaxed"]:
         print(f"   relaxed: {r['relaxed']}")
@@ -431,10 +458,16 @@ def main(argv=None):
 
     s = sub.add_parser("ingest", help="load NHTSA data")
     s.add_argument("--data", type=Path, help="data folder (default: auto-detect ./data or parents)")
-    s.add_argument("--since", type=int, help="only recalls reported in/after this year (quick demo)")
-    s.add_argument("--limit", type=int, help="only the N most recent recalls")
+    s.add_argument("--source", nargs="+", default=["all"], metavar="NAME",
+                   help="which dataset(s): all (default: every one whose files are present), recalls, "
+                        "complaints, investigations, bulletins, ratings")
+    s.add_argument("--since", type=int, help="only records from this year on (overrides each source's default)")
+    s.add_argument("--all", action="store_true",
+                   help="no default year windows: every complaint (1.6M, ~2 h) and every bulletin (262k)")
+    s.add_argument("--limit", type=int, help="only the N most recent records per source")
     s.add_argument("--embedder", default="minilm", choices=["minilm", "hashing"])
-    s.add_argument("--index", default="hnsw", choices=["hnsw", "ivf", "flat"])
+    s.add_argument("--index", choices=["hnsw", "ivf", "flat"],
+                   help="override the index (default: HNSW for small sources, IVF for complaints/bulletins)")
     s.add_argument("--M", type=int, default=16)
     s.add_argument("--ef-construction", type=int, default=100)
     s.set_defaults(fn=cmd_ingest)
@@ -448,6 +481,8 @@ def main(argv=None):
 
     s = sub.add_parser("search")
     s.add_argument("query")
+    s.add_argument("--source", default="recalls", help="collection to search, or 'all' (default: recalls)")
+    s.add_argument("--mix", default="balanced", choices=["balanced", "similarity"], help="merge mode for --source all")
     s.add_argument("-k", type=int, default=5)
     s.add_argument("--mode", default="vector", choices=["vector", "keyword", "hybrid"])
     s.add_argument("--index", choices=["hnsw", "ivf", "flat"])
@@ -458,6 +493,9 @@ def main(argv=None):
 
     s = sub.add_parser("ask")
     s.add_argument("question")
+    s.add_argument("--sources", nargs="+", metavar="NAME", help="limit to these collections (default: all present)")
+    s.add_argument("--mix", default="balanced", choices=["balanced", "similarity"],
+                   help="how results from different sources are merged")
     s.add_argument("-k", type=int, default=6)
     s.add_argument("--mode", default="hybrid", choices=["vector", "keyword", "hybrid"])
     s.add_argument("--llm", default="auto", choices=["auto", "offline"], help="offline = skip the LLM")
